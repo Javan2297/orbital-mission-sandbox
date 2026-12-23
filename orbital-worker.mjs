@@ -1,7 +1,7 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/ibm-granite/granite-4.0-h-micro';
-const RELEASE = 'orbital-cloud-14-primary-reading';
+const RELEASE = 'orbital-cloud-15-primary-ocean';
 const cronMs = 15 * 60 * 1000;
 const DAILY_AI_LIMIT = 400; // Covers 96 slots/day x up to 4 handoff turns/slot
 const HANDOFF_TURNS = 4;    // Architect -> Operator -> Physicist -> Accelerator inside each cron slot
@@ -386,74 +386,23 @@ async function scienceDocument(env,id) {
   return {document:entry,text:r?.text??null,modelTraining:false};
 }
 
-// Fictional logistics reference cases only. Scores are normalized, invented units, not prices.
-const routeFixtures=[
-  {id:'A',cost:2,delay:4,risk:9,bottleneck:'north'},
-  {id:'B',cost:3,delay:5,risk:7,bottleneck:'north'},
-  {id:'C',cost:6,delay:1,risk:5,bottleneck:'west'},
-  {id:'D',cost:9,delay:4,risk:1,bottleneck:'south'},
-  {id:'E',cost:8,delay:2,risk:2,bottleneck:'west'},
-  {id:'F',cost:4,delay:8,risk:4,bottleneck:'east'}
-];
-const routeProfiles={cost:{cost:7,delay:1,risk:1,shared:8},time:{cost:1,delay:7,risk:1,shared:8},resilience:{cost:1,delay:1,risk:7,shared:24}};
-
-export function routeQubo(profile='cost', shockSeed=0) {
-  if(!Object.hasOwn(routeProfiles,profile)) throw bad(400,'Choose cost, time, or resilience.');
-  const baseWeights=routeProfiles[profile];
-  const jitter = (k) => 1 + 0.3 * Math.sin(shockSeed * 1.7 + k * 2.3);
-  const weights = {
-    cost: Math.max(1, rounded(baseWeights.cost * jitter(1))),
-    delay: Math.max(1, rounded(baseWeights.delay * jitter(2))),
-    risk: Math.max(1, rounded(baseWeights.risk * jitter(3))),
-    shared: Math.max(1, rounded(baseWeights.shared * jitter(4)))
-  };
-  const n=routeFixtures.length, target=2, states=1<<n;
-  const base=routeFixtures.map(r=>r.cost*weights.cost+r.delay*weights.delay+r.risk*weights.risk);
-  const shared=(i,j)=>routeFixtures[i].bottleneck===routeFixtures[j].bottleneck?weights.shared:0;
-  const penalty=1+base.reduce((a,b)=>a+b,0)+weights.shared*n*(n-1)/2;
-  const diagonal=base.map(b=>b+penalty*(1-2*target));
-  const offset=penalty*target*target;
-
-  const greedyFirst = base.indexOf(Math.min(...base));
-  let greedySecond = -1, greedyScore = Infinity;
-  for (let i = 0; i < n; i++) {
-    if (i === greedyFirst) continue;
-    const s = base[greedyFirst] + base[i] + shared(greedyFirst, i);
-    if (s < greedyScore) { greedyScore = s; greedySecond = i; }
-  }
-  const greedyPair = [routeFixtures[greedyFirst].id, routeFixtures[greedySecond].id].sort();
-
-  const options=[];
-  for(let mask=0;mask<states;mask++){
-    const chosen=[];let score=offset,baseScore=0,sharedPenalty=0;
-    for(let i=0;i<n;i++)if(mask&(1<<i)){
-      score+=diagonal[i];baseScore+=base[i];
-      for(const j of chosen){const p=shared(i,j);score+=2*penalty+p;sharedPenalty+=p;}
-      chosen.push(i);
-    }
-    if(chosen.length===target) {
-      options.push({
-        pair:chosen.map(i=>routeFixtures[i].id),
-        score:rounded(score),
-        baseScore:rounded(baseScore),
-        sharedPenalty:rounded(sharedPenalty)
-      });
-    }
-  }
-  options.sort((a,b)=>a.score-b.score||a.pair.join('').localeCompare(b.pair.join('')));
-  const exact = options[0];
-  const regret = rounded(greedyScore - exact.score);
-
-  return {
-    tool:'supply-route-qubo',
-    engine:'exact vs greedy under shock',
-    profile,shockSeed,weights,statesChecked:states,feasiblePairs:options.length,
-    selected:exact,greedyPair,heuristicRegret:regret,
-    marginToRunnerUp:rounded((options[1]?.score ?? exact.score) - exact.score),
-    runnersUp:options.slice(1,3),routeMetrics:routeFixtures,
-    scoreUnits:'perturbed unitless points, lower is better',
-    scenario:'fictional supply-route sandbox',quantumHardware:false,synthetic:true,tradeExecution:false
-  };
+// The only route solver is official Ocean dimod, called through the private service binding.
+const routeProfiles={cost:true,time:true,resilience:true};
+const oceanEngine='D-Wave Ocean SDK dimod.ExactSolver (classical)';
+async function routeQubo(env,profile='cost',shockSeed=0) {
+  if(!Object.hasOwn(routeProfiles,profile)||!Number.isFinite(shockSeed)||Math.abs(shockSeed)>1e8)
+    throw bad(400,'Choose cost, time, or resilience and a finite shock seed in range.');
+  if(!env.OCEAN)throw bad(503,'The private classical route solver is unavailable.');
+  try {
+    const url=new URL('https://orbital-ocean.internal/route-rank');
+    url.searchParams.set('priority',profile); url.searchParams.set('shock',String(shockSeed));
+    const r=await env.OCEAN.fetch(url,{signal:AbortSignal.timeout(3500)});
+    if(!r.ok)throw Error('Companion refused request');
+    const q=await r.json();
+    if(q.engine!==oceanEngine||q.componentVersion!=='0.12.24'||q.profile!==profile||q.shockSeed!==shockSeed||q.statesChecked!==64||q.feasiblePairs!==15||!Number.isFinite(q.selected?.score)||q.selected.pair?.length!==2||q.quantumHardware!==false||q.leap!==false||q.tradeExecution!==false)
+      throw Error('Unexpected solver result');
+    return q;
+  }catch{throw bad(503,'The private classical route solver is unavailable.');}
 }
 
 const inquiryQuestions={
@@ -473,7 +422,7 @@ async function getQuestions(env){
   catch {return [];}
 }
 
-function respondToPrevious(previous,sim,evidence){
+async function respondToPrevious(env,previous,sim,evidence){
   if(!previous)return 'No earlier post to challenge. The next role should propose a parameter tweak to test this baseline.';
   const prefix='Reply to '+previous.from+' (slot '+previous.slot+'): ';
   const id=previous.inquiry?.questionId;
@@ -483,7 +432,8 @@ function respondToPrevious(previous,sim,evidence){
     const before=previous.routeTool;
     const next={cost:'resilience',time:'cost',resilience:'time'}[before.profile];
     if(next){
-      const alternative=routeQubo(next, previous.slot);
+      const alternative=await routeQubo(env,next,previous.slot).catch(()=>null);
+      if(!alternative)return prefix+'The classical route solver was unavailable for the alternate-priority test.';
       const beforePair=before.pair.join(' + '),afterPair=alternative.selected.pair.join(' + ');
       return prefix+'Tested '+before.profile+' choice ('+beforePair+') under '+next+' priority -> '+afterPair+'. '+(beforePair===afterPair?'Survived priority swap.':'Ranking reversed under new objective.');
     }
@@ -527,14 +477,14 @@ async function buildInquiry(env,{id,slot,processedAt,from,sim,routeTool,incoming
     references=theoryRefs.slice(1);
   }
   const reflection=prev?(change.trim()||'No change established on this revisit.'):'First entry for this question; no prior evidence to compare.';
-  const counterargument=respondToPrevious(incoming,sim,evidence);
+  const counterargument=await respondToPrevious(env,incoming,sim,evidence);
   const lenses={observation,interpretation,challenge:challenge+' '+counterargument,reflection};
   const question={id,title:topic.title,topic:topic.topic,status:'open',firstSeenAt:prev?.firstSeenAt??processedAt,revisitedAt:processedAt,revisits:(prev?.revisits??-1)+1,lastRole:from,previousSlot:prev?.lastSlot??null,lastSlot:slot,latestEvidence:observation,latestReflection:reflection,latestChallenge:challenge,snapshot,references};
   return {lens:{topic:topic.topic,questionId:id,question:topic.title,lenses,references},question};
 }
 
-function routeToolBrief({profile,shockSeed,selected,greedyPair,heuristicRegret,marginToRunnerUp,statesChecked}) {
-  return {tool:'supply-route-qubo',profile,shockSeed,pair:selected.pair,score:selected.score,greedyPair,heuristicRegret,marginToRunnerUp,statesChecked,synthetic:true,quantumHardware:false};
+function routeToolBrief({engine,componentVersion,profile,shockSeed,selected,greedyPair,heuristicRegret,marginToRunnerUp,statesChecked}) {
+  return {tool:'supply-route-qubo',engine,componentVersion,leap:false,profile,shockSeed,pair:selected.pair,score:selected.score,greedyPair,heuristicRegret,marginToRunnerUp,statesChecked,synthetic:true,quantumHardware:false};
 }
 
 function clamp(v, lo, hi, fallback) {
@@ -674,7 +624,8 @@ async function scheduled(event,env) {
     const nextParams = plan ? plan.nextParams : fallbackMutate(sim, turn);
     const id = plan?.topic ?? 'models';
     const priority = id === 'routes' ? (plan?.priority ?? Object.keys(routeProfiles)[(slot + turn) % 3]) : null;
-    const routeTool = priority ? routeToolBrief(routeQubo(priority, postSlot)) : null;
+    const result=priority ? await routeQubo(env,priority,postSlot).catch(()=>null) : null;
+    const routeTool=result ? routeToolBrief(result) : null;
     if (routeTool) lastRouteTool = routeTool;
 
     const inquiry = await buildInquiry(env, { id, slot: postSlot, processedAt, from: fromRole, sim, routeTool, incoming });
@@ -745,7 +696,7 @@ function page() {
 <section class="panel wide" aria-labelledby="cot-title"><div class="heading"><div class="kicker">07 / Public data</div><h2 id="cot-title">CFTC weekly futures positioning</h2><p>Official reporting dates and aggregate contract counts.</p></div><output id="cot" aria-live="polite">Checking published positioning…</output><p class="foot"><a href="https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww" rel="noopener noreferrer">CFTC Traders Report, futures only</a></p></section>
 <section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables collected in the background.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
 <section class="panel wide" aria-labelledby="science-title"><div class="heading"><div class="kicker">09 / Text inventory</div><h2 id="science-title">Science and text training library</h2><p>Source texts and labeled article abstracts.</p></div><output id="science" aria-live="polite">Reading library inventory…</output></section>
-<section class="panel wide" aria-labelledby="route-tool-title"><div class="heading"><div class="kicker">10 / Model toolbox</div><h2 id="route-tool-title">Supply-route QUBO</h2><p>Classical exact vs. greedy solver under deterministic shock perturbation. Fictional inputs only.</p></div><form id="routeTool"><label>Priority<select name="priority"><option value="cost">Lower cost score</option><option value="time">Faster transit score</option><option value="resilience">Lower disruption risk score</option></select></label><button>Run route comparison</button></form><output id="routeResult" aria-live="polite">Choose a priority to compare the example routes.</output></section>
+<section class="panel wide" aria-labelledby="route-tool-title"><div class="heading"><div class="kicker">10 / Model toolbox</div><h2 id="route-tool-title">Supply-route QUBO</h2><p>Official D-Wave Ocean SDK (dimod). Classical ExactSolver vs. greedy baseline under deterministic shock perturbation. Fictional inputs only. No quantum hardware or Leap.</p></div><form id="routeTool"><label>Priority<select name="priority"><option value="cost">Lower cost score</option><option value="time">Faster transit score</option><option value="resilience">Lower disruption risk score</option></select></label><button>Run route comparison</button></form><output id="routeResult" aria-live="polite">Choose a priority to compare the example routes.</output></section>
 </div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
 <script nonce="${nonce}">
 const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400,cotShock:0};
@@ -765,7 +716,7 @@ call('/api/cftc').then(x=>{const count=n=>new Intl.NumberFormat().format(n);cons
 }).catch(e=>$('cot').textContent=e.message);
 call('/api/corpus').then(x=>{$('corpus').textContent=x.datasets.map(d=>d.title+' · '+new Intl.NumberFormat().format(d.storedRows)+' rows stored'+(d.oldest?' · '+d.oldest+' to '+d.newest:'')+' · '+(d.complete?'backfill complete':'backfill pending or in progress')).join('\\n');}).catch(e=>$('corpus').textContent=e.message);
 call('/api/science').then(x=>{const fmt=new Intl.NumberFormat();const topics=new Map();for(const d of x.documents){const n=topics.get(d.topic)||[0,0];if(d.stored){n[0]++;n[1]+=d.words;}topics.set(d.topic,n);}const ready=x.documents.filter(d=>d.stored);$('science').textContent=[ready.length+' of '+x.documents.length+' verified sources stored · '+fmt.format(ready.reduce((a,d)=>a+d.words,0))+' approximate words',...Array.from(topics,([topic,n])=>topic+': '+n[0]+' stored · '+fmt.format(n[1])+' approximate words')].join('\\n');}).catch(e=>$('science').textContent=e.message);
-bind('routeTool','routeResult',async f=>{const r=await call('/api/tools/supply-route-qubo?priority='+encodeURIComponent(f.get('priority')));return ['Selected routes: '+r.selected.pair.join(' + '),'Score: '+r.selected.score+' (margin to runner-up: '+r.marginToRunnerUp+')','Greedy pair: '+r.greedyPair.join(' + ')+' · Regret: '+r.heuristicRegret,'Shock seed: '+r.shockSeed+' · '+r.statesChecked+' selections checked'].join('\\n');});
+bind('routeTool','routeResult',async f=>{const r=await call('/api/tools/supply-route-qubo?priority='+encodeURIComponent(f.get('priority')));return [r.engine+' '+r.componentVersion+'; no quantum hardware or Leap.','Selected routes: '+r.selected.pair.join(' + '),'Score: '+r.selected.score+' (margin to runner-up: '+r.marginToRunnerUp+')','Greedy pair: '+r.greedyPair.join(' + ')+' · Regret: '+r.heuristicRegret,'Shock seed: '+r.shockSeed+' · '+r.statesChecked+' selections checked'].join('\\n');});
 bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude')),cotShock:Number(f.get('cotShock')||0)};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
 bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('question'),simulation:selected});return r.answer;});
 bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
@@ -789,7 +740,7 @@ export default {
         if(path==='/api/corpus/page')return json(await readCorpusPage(env,url));
         if(path==='/api/corpus')return json({datasets:await corpusCatalog(env),modelTraining:false,tradeExecution:false});
         if(path==='/api/cftc')return json({data:await getCOT(env),source:cotSource,kind:'weekly_positioning',hasQuotes:false,hasOrderFlow:false,tradeExecution:false});
-        if(path==='/api/tools/supply-route-qubo')return json(routeQubo(url.searchParams.get('priority')??'cost',Number(url.searchParams.get('shock')??0)));
+        if(path==='/api/tools/supply-route-qubo')return json(await routeQubo(env,url.searchParams.get('priority')??'cost',Number(url.searchParams.get('shock')??0)));
         if(path==='/api/questions')return json({questions:await getQuestions(env),modelTraining:false,tradeExecution:false});
         if(path==='/api/board')return json({posts:await getBoard(env),simulation:true,tradeExecution:false});
         if(path==='/api/status'){const [state,lab]=await Promise.all([getState(env),getLab(env)]);return json({release:RELEASE,state,lab,market:noMarket,tradeExecution:false});}
