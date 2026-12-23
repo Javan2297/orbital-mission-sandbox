@@ -1,3 +1,4 @@
+// ROLE: THE OPERATOR — Converts ambitious ideas into working C++ systems via local Llama.
 #include <algorithm>
 #include <cmath>
 #include <iomanip>

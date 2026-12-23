@@ -1,3 +1,4 @@
+// ROLE: THE ACCELERATOR — Compresses timelines and pushes rapid iterative experimentation.
 #include <algorithm>
 #include <array>
 #include <cmath>

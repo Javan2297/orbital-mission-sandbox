@@ -1,3 +1,4 @@
+// ROLE: THE ARCHITECT — Sets ambitious technical objectives and demands rapid execution.
 #include <algorithm>
 #include <cmath>
 #include <iomanip>

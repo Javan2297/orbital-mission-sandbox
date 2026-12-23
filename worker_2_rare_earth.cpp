@@ -1,3 +1,4 @@
+// ROLE: THE PHYSICIST — Challenges ideas using first principles and physical constraints.
 #include <algorithm>
 #include <array>
 #include <cmath>
