@@ -1,7 +1,7 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
-const RELEASE = 'orbital-cloud-9';
+const RELEASE = 'orbital-cloud-10';
 const cronMs = 15 * 60 * 1000;
 const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
 const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
@@ -28,14 +28,14 @@ const d2lAuthors='Aston Zhang, Zachary C. Lipton, Mu Li, Alexander J. Smola, Div
 const tu=(id,title,topic)=>({id:'tu-'+id,title,topic,author:tidema,source:delft+'content/'+id+'.html',url:delft+'_sources/content/'+id+'.md',license:'CC BY 4.0',rights:by,licenseEvidence:delft,kind:'chapter source'});
 const dl=(id,title)=>({id:'d2l-'+id,title,topic:'Text-model training',author:d2lAuthors,source:'https://github.com/d2l-ai/d2l-en/blob/23d7a5aecceee57d1292c56e90cce307f183bb0a/chapter_natural-language-processing-pretraining/'+id+'.md',url:d2l+id+'.md',license:'CC BY-SA 4.0',rights:bysa,licenseEvidence:'https://github.com/d2l-ai/d2l-en/blob/master/LICENSE',kind:'chapter source'});
 const nasa=(id,title,source,selector)=>({id,topic:'Civilian spaceflight',title,author:'NASA STEM Team',source,url:source,selector,license:'U.S. government-authored text, public domain in the United States; NASA attribution',rights:'https://www.usa.gov/government-copyright',licenseEvidence:source,kind:'text extraction; no images or logos'});
-const springer=(id,title,author,source,selector,kind)=>({id,title,author,source,url:source,selector,topic:'String and M-theory research',license:'CC BY 4.0',rights:by,licenseEvidence:source,kind});
+const research=(id,title,author,source,url,format,doi)=>({id,title,author,source,url,format,doi,topic:'String and M-theory research',license:'CC BY 4.0',rights:by,licenseEvidence:url,kind:'abstract only, not full paper'});
 const scienceSources=[
   dl('bert-pretraining','Pretraining BERT'),
   tu('linearalgebra','Linear algebra','Pure mathematics'),
   tu('introduction','The emergence of quantum mechanics','Quantum theory'),
   nasa('nasa-orbits','What Is an Orbit?','https://www.nasa.gov/learning-resources/for-kids-and-students/what-is-an-orbit/','.entry-content'),
-  springer('string-swampland','Swampland Revisited','Joseph Silk and Michel Cassé, Foundations of Physics, 52, 86 (2022)','https://link.springer.com/article/10.1007/s10701-022-00601-w','#Abs1-section, .c-article-body .main-content','article body and abstract, extracted text'),
-  springer('m-duality','Electric-magnetic duality in a class of G₂-compactifications of M-theory','James Halverson, Benjamin Sung and Jiahua Tian, Journal of High Energy Physics (2023)','https://link.springer.com/article/10.1007/jhep04(2023)089','#Abs1-section','abstract only, not full paper'),
+  research('string-swampland-crossref','Swampland Revisited','Joseph Silk and Michel Cassé, Foundations of Physics, 52, 86 (2022)','https://link.springer.com/article/10.1007/s10701-022-00601-w','https://api.crossref.org/works/10.1007/s10701-022-00601-w','crossref','10.1007/s10701-022-00601-w'),
+  research('m-duality-scoap','Electric-magnetic duality in a class of G₂-compactifications of M-theory','James Halverson, Benjamin Sung and Jiahua Tian, Journal of High Energy Physics (2023)','https://repo.scoap3.org/records/77127','https://repo.scoap3.org/api/records/77127/','scoap','10.1007/jhep04(2023)089'),
   dl('bert','Bidirectional Encoder Representations from Transformers'),
   tu('complexnumbers','Complex numbers','Pure mathematics'),
   tu('SEsolutions','Solutions to the Schrödinger equation','Quantum theory'),
@@ -273,7 +273,7 @@ async function backfillCorpus(env,slot) {
 async function scienceCatalog(env) {
   let state=[];
   try {state=(await env.STATE.prepare('SELECT id,attempts,fetched_at,bytes,words FROM orbital_science').all()).results;} catch {}
-  return scienceSources.map(({url,selector,...d})=>{
+  return scienceSources.map(({url,selector,format,doi,...d})=>{
     const r=state.find(row=>row.id===d.id);
     return {...d,stored:!!r?.bytes,bytes:r?.bytes??0,words:r?.words??0,retrievedAt:r?.bytes?r.fetched_at:null,status:r?.bytes?'stored':r?.attempts>=3?'source unavailable after three tries':'pending'};
   });
@@ -286,12 +286,21 @@ async function fetchScience(env,now) {
   const stamp=new Date(now).toISOString();
   let text=null,bytes=0,words=0;
   try {
-    const r=await fetch(pick.url,{redirect:'error',signal:AbortSignal.timeout(6500),headers:{accept:pick.selector?'text/html':'text/markdown,text/plain'}});
-    if(!r.ok||!(r.headers.get('content-type')??'').toLowerCase().startsWith(pick.selector?'text/html':'text/'))throw Error('Unexpected science content');
+    const accept=pick.format?'application/json':pick.selector?'text/html':'text/markdown,text/plain';
+    const r=await fetch(pick.url,{redirect:'error',signal:AbortSignal.timeout(6500),headers:{accept}});
+    if(!r.ok||!(r.headers.get('content-type')??'').toLowerCase().startsWith(pick.format?'application/json':pick.selector?'text/html':'text/'))throw Error('Unexpected science content');
     const reader=r.body.getReader(),chunks=[];let size=0;
     for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>(pick.selector?650000:200000)){await reader.cancel();throw Error('Science source exceeded limit');}chunks.push(value);}
     const raw=new Uint8Array(size);let offset=0;for(const chunk of chunks){raw.set(chunk,offset);offset+=chunk.byteLength;}
-    if(pick.selector){
+    if(pick.format){
+      const j=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+      const src=pick.format==='crossref'?j.message:j.metadata;
+      const dois=pick.format==='crossref'?[src?.DOI]:src?.dois?.map(x=>x.value);
+      const valid=src?.license?.some(x=>/^https?:\/\/creativecommons\.org\/licenses\/by\/4\.0\/?$/.test(x.URL??x.url??''));
+      const abstract=pick.format==='crossref'?src?.abstract:src?.abstracts?.find(x=>x.source==='Springer')?.value;
+      if(!valid||!dois?.some(x=>String(x).toLowerCase()===pick.doi)||typeof abstract!=='string'||abstract.length>20000)throw Error('Unexpected research record');
+      text=abstract.replace(/<jats:title>[\s\S]*?<\/jats:title>/gi,' ').replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim();
+    }else if(pick.selector){
       const parts=[];
       const rw=new HTMLRewriter().on(pick.selector,{text(t){parts.push(t.text);},element(e){e.onEndTag(()=>parts.push('\n'));}}).on('script, style, noscript, figure, img, video, iframe, audio',{element(e){e.remove();}});
       await rw.transform(new Response(raw,{headers:{'content-type':'text/html;charset=utf-8'}})).arrayBuffer();
@@ -299,7 +308,7 @@ async function fetchScience(env,now) {
     }else text=new TextDecoder('utf-8',{fatal:true}).decode(raw).trim();
     bytes=new TextEncoder().encode(text).byteLength;
     words=text.split(/\s+/).length;
-    if(bytes>200000||words<95||/^<!DOCTYPE|^<html/i.test(text))throw Error('Science text did not pass checks');
+    if(bytes>200000||words<(pick.format?50:95)||/^<!DOCTYPE|^<html/i.test(text))throw Error('Science text did not pass checks');
   } catch {text=null;bytes=0;words=0;}
   await env.STATE.prepare('INSERT INTO orbital_science(id,attempts,fetched_at,bytes,words,text) VALUES(?,1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempts=orbital_science.attempts+1,fetched_at=excluded.fetched_at,bytes=excluded.bytes,words=excluded.words,text=excluded.text WHERE orbital_science.bytes=0').bind(pick.id,stamp,bytes,words,text).run();
 }
