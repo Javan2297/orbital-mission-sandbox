@@ -46,7 +46,8 @@ jobs:
         run: |
           python -m py_compile src/entry.py
           printf '%s  %s\n' 40707c19520f76b7488916593723c24f93d6f695f63e3ebf53858930a3e6fe12 wheels/dimod-0.12.24-cp314-cp314-pyemscripten_2026_0_wasm32.whl | sha256sum -c -
-          pipx run --spec uv==0.13.14 uv pip sync --no-build --require-hashes --target python_modules --python-version 3.14.2 --python-platform wasm32-pyemscripten_2026_0 pylock.toml
+          pipx run --spec uv==0.13.14 uv python install 3.14.2
+          pipx run --spec uv==0.13.14 uv pip sync --no-build --require-hashes --target python_modules --python 3.14.2 --python-version 3.14.2 --python-platform wasm32-pyemscripten_2026_0 pylock.toml
       - name: Deploy the private Orbital Ocean companion
         env:
           CLOUDFLARE_ACCOUNT_ID: 8736d233fd7fba56175f9945e99a77f0
