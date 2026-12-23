@@ -1,7 +1,7 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
-const RELEASE = 'orbital-cloud-7';
+const RELEASE = 'orbital-cloud-8';
 const cronMs = 15 * 60 * 1000;
 const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
 const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
@@ -19,6 +19,35 @@ const corpusSources=[
 const corpusStateSql=`CREATE TABLE IF NOT EXISTS orbital_corpus_state (dataset TEXT PRIMARY KEY, slot INTEGER NOT NULL, cursor_date TEXT, cursor_id TEXT, row_count INTEGER NOT NULL, complete INTEGER NOT NULL, newest TEXT, oldest TEXT, checked_at TEXT NOT NULL)`;
 const corpusPageSql=`CREATE TABLE IF NOT EXISTS orbital_corpus_pages (dataset TEXT NOT NULL, page_key TEXT NOT NULL, row_count INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(dataset,page_key))`;
 const corpusLimit=500;
+const scienceSql=`CREATE TABLE IF NOT EXISTS orbital_science (id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, fetched_at TEXT NOT NULL, bytes INTEGER NOT NULL, words INTEGER NOT NULL, text TEXT)`;
+const delft='https://interactivetextbooks.tudelft.nl/introduction-to-quantum-mechanics/';
+const d2l='https://raw.githubusercontent.com/d2l-ai/d2l-en/23d7a5aecceee57d1292c56e90cce307f183bb0a/chapter_natural-language-processing-pretraining/';
+const by='https://creativecommons.org/licenses/by/4.0/',bysa='https://creativecommons.org/licenses/by-sa/4.0/';
+const tidema='Timon Idema, Introduction to quantum mechanics, TU Delft Open, 2025';
+const d2lAuthors='Aston Zhang, Zachary C. Lipton, Mu Li, Alexander J. Smola, Dive into Deep Learning';
+const tu=(id,title,topic)=>({id:'tu-'+id,title,topic,author:tidema,source:delft+'content/'+id+'.html',url:delft+'_sources/content/'+id+'.md',license:'CC BY 4.0',rights:by,licenseEvidence:delft,kind:'chapter source'});
+const dl=(id,title)=>({id:'d2l-'+id,title,topic:'Text-model training',author:d2lAuthors,source:'https://github.com/d2l-ai/d2l-en/blob/23d7a5aecceee57d1292c56e90cce307f183bb0a/chapter_natural-language-processing-pretraining/'+id+'.md',url:d2l+id+'.md',license:'CC BY-SA 4.0',rights:bysa,licenseEvidence:'https://github.com/d2l-ai/d2l-en/blob/master/LICENSE',kind:'chapter source'});
+const nasa=(id,title,source,selector)=>({id,topic:'Civilian spaceflight',title,author:'NASA, Basics of Space Flight',source,url:source,selector,license:'U.S. government-authored text, public domain in the United States; NASA attribution',rights:'https://www.usa.gov/government-copyright',licenseEvidence:source,kind:'text extraction; no images or logos'});
+const springer=(id,title,author,source,selector,kind)=>({id,title,author,source,url:source,selector,topic:'String and M-theory research',license:'CC BY 4.0',rights:by,licenseEvidence:source,kind});
+const scienceSources=[
+  dl('bert-pretraining','Pretraining BERT'),
+  tu('linearalgebra','Linear algebra','Pure mathematics'),
+  tu('introduction','The emergence of quantum mechanics','Quantum theory'),
+  nasa('nasa-orbits','Gravity and mechanics: How orbits work','https://science.nasa.gov/learn/basics-of-space-flight/chapter3-4/','.toc-main-content'),
+  springer('string-swampland','Swampland Revisited','Joseph Silk and Michel Cassé, Foundations of Physics, 52, 86 (2022)','https://link.springer.com/article/10.1007/s10701-022-00601-w','#Abs1-section, .c-article-body .main-content','article body and abstract, extracted text'),
+  springer('m-duality','Electric-magnetic duality in a class of G₂-compactifications of M-theory','James Halverson, Benjamin Sung and Jiahua Tian, Journal of High Energy Physics (2023)','https://link.springer.com/article/10.1007/jhep04(2023)089','#Abs1-section','abstract only, not full paper'),
+  dl('bert','Bidirectional Encoder Representations from Transformers'),
+  tu('complexnumbers','Complex numbers','Pure mathematics'),
+  tu('SEsolutions','Solutions to the Schrödinger equation','Quantum theory'),
+  tu('multivariatecalculus','Multivariable calculus','Pure mathematics'),
+  tu('differentialequations','Differential equations','Pure mathematics'),
+  dl('word2vec','Word embeddings and word2vec'),
+  dl('subword-embedding','Subword embeddings'),
+  dl('bert-dataset','The dataset for pretraining BERT'),
+  tu('angularmomentum','Angular momentum','Quantum theory'),
+  tu('perturbationtheory','Perturbation theory','Quantum theory'),
+  tu('relativisticquantummechanics','Relativistic quantum mechanics','Quantum theory')
+];
 const boardSql = `CREATE TABLE IF NOT EXISTS orbital_board (slot INTEGER PRIMARY KEY, value TEXT NOT NULL)`;
 const steps = ['Terminal anchor','Perturb shear','Diverge path','Tighten manifold','Invert duality'];
 const noMarket = 'No connected live feed. Import authorized Futures Signal Ledger observations for read-only replay.';
@@ -241,6 +270,46 @@ async function backfillCorpus(env,slot) {
   batch.push(q);
   await env.STATE.batch(batch);
 }
+async function scienceCatalog(env) {
+  let state=[];
+  try {state=(await env.STATE.prepare('SELECT id,attempts,fetched_at,bytes,words FROM orbital_science').all()).results;} catch {}
+  return scienceSources.map(({url,selector,...d})=>{
+    const r=state.find(row=>row.id===d.id);
+    return {...d,stored:!!r?.bytes,bytes:r?.bytes??0,words:r?.words??0,retrievedAt:r?.bytes?r.fetched_at:null,status:r?.bytes?'stored':r?.attempts>=3?'source unavailable after three tries':'pending'};
+  });
+}
+async function fetchScience(env,now) {
+  await env.STATE.prepare(scienceSql).run();
+  const state=(await env.STATE.prepare('SELECT id,attempts,fetched_at,bytes FROM orbital_science').all()).results;
+  const pick=scienceSources.find(d=>{const r=state.find(x=>x.id===d.id);return !r||(!r.bytes&&r.attempts<3&&now-Date.parse(r.fetched_at)>=3600000);});
+  if(!pick)return;
+  const stamp=new Date(now).toISOString();
+  let text=null,bytes=0,words=0;
+  try {
+    const r=await fetch(pick.url,{redirect:'error',signal:AbortSignal.timeout(6500),headers:{accept:pick.selector?'text/html':'text/markdown,text/plain'}});
+    if(!r.ok||!(r.headers.get('content-type')??'').toLowerCase().startsWith(pick.selector?'text/html':'text/'))throw Error('Unexpected science content');
+    const reader=r.body.getReader(),chunks=[];let size=0;
+    for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>(pick.selector?650000:200000)){await reader.cancel();throw Error('Science source exceeded limit');}chunks.push(value);}
+    const raw=new Uint8Array(size);let offset=0;for(const chunk of chunks){raw.set(chunk,offset);offset+=chunk.byteLength;}
+    if(pick.selector){
+      const parts=[];
+      const rw=new HTMLRewriter().on(pick.selector,{text(t){parts.push(t.text);},element(e){e.onEndTag(()=>parts.push('\n'));}}).on('script, style, noscript, figure, img, video, iframe, audio',{element(e){e.remove();}});
+      await rw.transform(new Response(raw,{headers:{'content-type':'text/html;charset=utf-8'}})).arrayBuffer();
+      text=parts.join('').replace(/[\t \r]+/g,' ').replace(/\n{3,}/g,'\n\n').trim();
+    }else text=new TextDecoder('utf-8',{fatal:true}).decode(raw).trim();
+    bytes=new TextEncoder().encode(text).byteLength;
+    words=text.split(/\s+/).length;
+    if(bytes>200000||words<95||/^<!DOCTYPE|^<html/i.test(text))throw Error('Science text did not pass checks');
+  } catch {text=null;bytes=0;words=0;}
+  await env.STATE.prepare('INSERT INTO orbital_science(id,attempts,fetched_at,bytes,words,text) VALUES(?,1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempts=orbital_science.attempts+1,fetched_at=excluded.fetched_at,bytes=excluded.bytes,words=excluded.words,text=excluded.text WHERE orbital_science.bytes=0').bind(pick.id,stamp,bytes,words,text).run();
+}
+async function scienceDocument(env,id) {
+  const entry=(await scienceCatalog(env)).find(d=>d.id===id);
+  if(!entry)throw bad(404,'Scientific corpus document not found.');
+  if(!entry.stored)return {document:entry,text:null,modelTraining:false};
+  const r=await env.STATE.prepare('SELECT text FROM orbital_science WHERE id=?').bind(id).first();
+  return {document:entry,text:r?.text??null,modelTraining:false};
+}
 async function askAI(env,q,context) {
   if(!env.AI) throw bad(503,'Workers AI binding is unavailable.');
   await ensure(env);
@@ -292,6 +361,7 @@ async function scheduled(event,env) {
     try { await env.STATE.prepare(cotSql).run(); await refreshCOT(env); } catch {}
   }
   try { await backfillCorpus(env,slot); } catch {}
+  try { await fetchScience(env,Date.now()); } catch {}
 }
 
 function page() {
@@ -310,6 +380,7 @@ function page() {
 <section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Model handoffs</div><h2 id="board-title">Message board</h2><p>Scheduled simulation notes pass between the four model roles. Some posts include a separately labeled Workers AI note. Latest 16 shown.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
 <section class="panel wide" aria-labelledby="cot-title"><div class="heading"><div class="kicker">07 / Public data</div><h2 id="cot-title">CFTC weekly futures positioning</h2><p>Official reporting dates and aggregate contract counts. No prices, bid/ask depth, trades, or live order flow. This does not feed the simulations or AI.</p></div><output id="cot" aria-live="polite">Checking published positioning…</output><p class="foot"><a href="https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww" rel="noopener noreferrer">CFTC Traders Report, futures only</a></p></section>
 <section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables, collected in the background. These are weekly position reports, not a price/depth feed. Collection does not train either model.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
+<section class="panel wide" aria-labelledby="science-title"><div class="heading"><div class="kicker">09 / Text inventory</div><h2 id="science-title">Science and text training library</h2><p>Source texts and labeled article abstracts. Licenses and authors are kept with each item. The library is collecting text, not training a model.</p></div><output id="science" aria-live="polite">Reading library inventory…</output></section>
 </div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
 <script nonce="${nonce}">
 const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400};
@@ -327,6 +398,7 @@ call('/api/cftc').then(x=>{const count=n=>new Intl.NumberFormat().format(n);cons
   $('cot').textContent=data?.rows.length?[...(data.status==='ok'?[]:['Latest refresh failed; showing the last published snapshot.']),...data.rows.map(r=>r.symbol+' · '+r.reportDate+' · Open interest '+count(r.openInterest)+' · Noncommercial longs '+count(r.noncommercialLongs)+' / shorts '+count(r.noncommercialShorts))].join('\\n'):'No published snapshot saved yet. The cloud checks at most once per UTC day.';
 }).catch(e=>$('cot').textContent=e.message);
 call('/api/corpus').then(x=>{$('corpus').textContent=x.datasets.map(d=>d.title+' · '+new Intl.NumberFormat().format(d.storedRows)+' rows stored'+(d.oldest?' · '+d.oldest+' to '+d.newest:'')+' · '+(d.complete?'backfill complete':'backfill pending or in progress')+' · public domain, source CFTC').join('\\n');}).catch(e=>$('corpus').textContent=e.message);
+call('/api/science').then(x=>{const fmt=new Intl.NumberFormat();const topics=new Map();for(const d of x.documents){const n=topics.get(d.topic)||[0,0];if(d.stored){n[0]++;n[1]+=d.words;}topics.set(d.topic,n);}const ready=x.documents.filter(d=>d.stored);$('science').textContent=[ready.length+' of '+x.documents.length+' verified sources stored · '+fmt.format(ready.reduce((a,d)=>a+d.words,0))+' approximate words',...Array.from(topics,([topic,n])=>topic+': '+n[0]+' stored · '+fmt.format(n[1])+' approximate words'),...ready.slice(0,7).map(d=>d.title+' · '+d.kind+' · '+d.license)].join('\\n');}).catch(e=>$('science').textContent=e.message);
 bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude'))};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
 bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('question'),simulation:selected});return r.answer;});
 bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
@@ -341,6 +413,8 @@ export default {scheduled,async fetch(request,env,ctx){
     if(!ctx.access) return json({error:'Sign in through Orbital Cloudflare Access.'},403);
     if(request.method==='GET') {
       if(path==='/')return page();
+      if(path==='/api/science/document')return json(await scienceDocument(env,url.searchParams.get('id')));
+      if(path==='/api/science')return json({documents:await scienceCatalog(env),modelTraining:false});
       if(path==='/api/corpus/page')return json(await readCorpusPage(env,url));
       if(path==='/api/corpus')return json({datasets:await corpusCatalog(env),modelTraining:false,tradeExecution:false});
       if(path==='/api/cftc')return json({data:await getCOT(env),source:cotSource,kind:'weekly_positioning',hasQuotes:false,hasOrderFlow:false,tradeExecution:false});
