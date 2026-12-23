@@ -8,6 +8,7 @@ on:
       - 'orbital-worker.mjs'
       - 'orbital-model.wasm'
       - 'wrangler.jsonc'
+      - 'orbital-ocean-companion.zip'
   workflow_dispatch:
 
 permissions:
@@ -22,7 +23,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.repository == 'Javan2297/orbital-mission-sandbox'
     runs-on: ubuntu-24.04
     environment: orbital-production
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - name: Check out the reviewed commit
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -36,6 +37,25 @@ jobs:
         run: |
           node --check orbital-worker.mjs
           node --input-type=module -e "import fs from 'node:fs'; const m=new WebAssembly.Module(fs.readFileSync('orbital-model.wasm')); for(const n of ['orbital_sim','orbital_explore','orbital_input','orbital_feeder']) if (!WebAssembly.Module.exports(m).some(e=>e.name===n&&e.kind==='function')) process.exit(1);"
+      - name: Verify and unpack the pinned private companion
+        run: |
+          printf '%s  %s\n' 9bac7cab66f0e6294239848cc1ffcdd8dacc0e304443e6e660f80ab1e461a0b9 orbital-ocean-companion.zip | sha256sum -c -
+          unzip -q orbital-ocean-companion.zip -d orbital-ocean
+      - name: Verify and vendor the private Ocean companion
+        working-directory: orbital-ocean
+        run: |
+          python -m py_compile src/entry.py
+          printf '%s  %s\n' 40707c19520f76b7488916593723c24f93d6f695f63e3ebf53858930a3e6fe12 wheels/dimod-0.12.24-cp314-cp314-pyemscripten_2026_0_wasm32.whl | sha256sum -c -
+          pipx run --spec uv==0.13.14 uv python install 3.14.2
+          pipx run --spec uv==0.13.14 uv pip sync --no-build --require-hashes --target python_modules --python 3.14.2 --python-version 3.14.2 --python-platform wasm32-pyemscripten_2026_0 pylock.toml
+      - name: Deploy the private Orbital Ocean companion
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 8736d233fd7fba56175f9945e99a77f0
+          CLOUDFLARE_API_TOKEN: ${{ secrets.ORBITAL_OCEAN_CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          npx --yes wrangler@4.177.0 deploy --config orbital-ocean/wrangler.jsonc --name orbital-ocean-companion
       - name: Deploy only Orbital Mission Sandbox
         env:
           CLOUDFLARE_ACCOUNT_ID: 8736d233fd7fba56175f9945e99a77f0
