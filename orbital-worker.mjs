@@ -1,6 +1,6 @@
 import module from './orbital-model.wasm';
 
-const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
+const MODEL = '@cf/ibm-granite/granite-4.0-h-micro';
 const RELEASE = 'orbital-cloud-14-primary-reading';
 const cronMs = 15 * 60 * 1000;
 const DAILY_AI_LIMIT = 400; // Covers 96 slots/day x up to 4 handoff turns/slot
