@@ -510,6 +510,16 @@ function parseHandoffPlan(text, currentParams) {
   } catch { return null; }
 }
 
+function aiFailureNumbers(error) {
+  const integer=(v,min,max)=>((typeof v==='number'||(typeof v==='string'&&/^\d{3,6}$/.test(v)))&&Number.isInteger(Number(v))&&Number(v)>=min&&Number(v)<=max)?Number(v):null;
+  const raw=typeof error?.message==='string'?error.message:'';
+  const http=raw.match(/\b(?:HTTP(?: status)?|status(?: code)?)["'"]?\s*[:=]?\s*([45][0-9]{2})\b/i)?.[1];
+  const status=integer(error?.status??error?.statusCode??error?.response?.status??error?.cause?.status,400,599)??integer(http,400,599);
+  const labeled=raw.match(/\b(?:AiError|WorkersAiError|AiGatewayError)[: ]+([0-9]{4,6})\b/i)?.[1]??raw.match(/\b(?:error code|code)["']?\s*[:=]?\s*["']?([0-9]{4,6})\b/i)?.[1];
+  const code=integer(error?.code??error?.errorCode??error?.errors?.[0]?.code??error?.cause?.code,1000,999999)??integer(labeled,1000,999999);
+  return status===null&&code===null?null:{status,code};
+}
+
 async function askAI(env,q,context,redTeam=false) {
   if(!env.AI) throw bad(503,'Workers AI binding is unavailable.');
   await ensure(env);
@@ -531,8 +541,8 @@ async function askAI(env,q,context,redTeam=false) {
       max_tokens:redTeam?320:192,
       temperature:redTeam?0.65:0.2
     });
-  } catch { throw bad(503,'Workers AI is unavailable or its shared free quota was reached.'); }
-  if(typeof result?.response!=='string'||!result.response.trim()) throw bad(503,'Workers AI returned no text.');
+  } catch (error) { throw Object.assign(bad(503,'Workers AI is unavailable or its shared free quota was reached.'),{aiDiagnostic:aiFailureNumbers(error)}); }
+  if(typeof result?.response!=='string'||!result.response.trim()) throw Object.assign(bad(503,'Workers AI returned no text.'),{aiDiagnostic:aiFailureNumbers(result)??'empty response'});
   return {model:MODEL,answer:result.response.trim(),tradeExecution:false};
 }
 
@@ -574,6 +584,8 @@ async function scheduled(event,env) {
   const labUpdates = [];
   const questionUpdates = [];
   let lastSim = null, lastSynthesis = previous?.synthesis ?? null, lastAiStatus = 'ok', lastRouteTool = null;
+
+  let aiDiagnostic=null;
 
   // Run a 4-turn live handoff loop inside this single scheduled tick
   for (let turn = 0; turn < HANDOFF_TURNS; turn++) {
@@ -617,7 +629,8 @@ async function scheduled(event,env) {
       } else {
         lastAiStatus = 'invalid JSON from agent; deterministic fallback mutation';
       }
-    } catch {
+    } catch (error) {
+      aiDiagnostic=error?.aiDiagnostic??aiDiagnostic;
       lastAiStatus = 'AI unavailable or quota reached; deterministic fallback mutation';
     }
 
@@ -658,7 +671,7 @@ async function scheduled(event,env) {
   const state={
     slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt,
     simulation:lastSim,nextParams:currentParams,turnsCompleted:HANDOFF_TURNS,
-    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,
+    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,aiDiagnostic,
     routeTool:lastRouteTool,market:'no live feed',waterfall,tradeExecution:false
   };
 
