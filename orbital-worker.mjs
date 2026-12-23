@@ -1,12 +1,24 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
-const RELEASE = 'orbital-cloud-5';
+const RELEASE = 'orbital-cloud-7';
 const cronMs = 15 * 60 * 1000;
 const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
 const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
 const modes = ['orbit','capability','materials','trading'];
 const roles = ['Architect','Operator','Physicist','Accelerator'];
+const cotSymbols = {'13874U':'MES','209747':'MNQ','124608':'MYM'};
+const cotEndpoint = 'https://publicreporting.cftc.gov/resource/6dca-aqww.json';
+const cotSource = 'https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww';
+const cotSql = `CREATE TABLE IF NOT EXISTS orbital_cot (id INTEGER PRIMARY KEY CHECK(id=1), day TEXT NOT NULL, value TEXT NOT NULL)`;
+const corpusRights='https://www.cftc.gov/WebPolicy/index.htm';
+const corpusSources=[
+  ['6dca-aqww','CFTC Legacy Futures Only','https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww',['noncomm_positions_long_all','noncomm_positions_short_all','comm_positions_long_all','comm_positions_short_all']],
+  ['gpe5-46if','CFTC Traders in Financial Futures, Futures Only','https://publicreportinghub.cftc.gov/Commitments-of-Traders/TFF-Futures-Only/gpe5-46if',['dealer_positions_long_all','dealer_positions_short_all','asset_mgr_positions_long','asset_mgr_positions_short','lev_money_positions_long','lev_money_positions_short']]
+];
+const corpusStateSql=`CREATE TABLE IF NOT EXISTS orbital_corpus_state (dataset TEXT PRIMARY KEY, slot INTEGER NOT NULL, cursor_date TEXT, cursor_id TEXT, row_count INTEGER NOT NULL, complete INTEGER NOT NULL, newest TEXT, oldest TEXT, checked_at TEXT NOT NULL)`;
+const corpusPageSql=`CREATE TABLE IF NOT EXISTS orbital_corpus_pages (dataset TEXT NOT NULL, page_key TEXT NOT NULL, row_count INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(dataset,page_key))`;
+const corpusLimit=500;
 const boardSql = `CREATE TABLE IF NOT EXISTS orbital_board (slot INTEGER PRIMARY KEY, value TEXT NOT NULL)`;
 const steps = ['Terminal anchor','Perturb shear','Diverge path','Tighten manifold','Invert duality'];
 const noMarket = 'No connected live feed. Import authorized Futures Signal Ledger observations for read-only replay.';
@@ -122,6 +134,113 @@ async function getBoard(env,limit=16) {
     return out.results.map(r=>JSON.parse(r.value));
   } catch { return []; }
 }
+async function getCOT(env) {
+  if(!env.STATE)return null;
+  try {
+    const row=await env.STATE.prepare('SELECT day,value FROM orbital_cot WHERE id=1').first();
+    return row?{day:row.day,...JSON.parse(row.value)}:null;
+  } catch { return null; }
+}
+function normalizeCOT(input,today) {
+  if(!Array.isArray(input)||input.length>24)throw new Error('Invalid CFTC response');
+  const out=new Map();
+  const count=x=>typeof x==='string'&&/^\d{1,12}$/.test(x)?Number(x):null;
+  for(const row of input) {
+    const symbol=cotSymbols[row?.cftc_contract_market_code];
+    if(!Object.hasOwn(cotSymbols,row?.cftc_contract_market_code) || out.has(symbol)) continue;
+    const reportDate=row.report_date_as_yyyy_mm_dd?.slice(0,10);
+    const openInterest=count(row.open_interest_all),noncommercialLongs=count(row.noncomm_positions_long_all),noncommercialShorts=count(row.noncomm_positions_short_all);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(reportDate)||reportDate>today||[openInterest,noncommercialLongs,noncommercialShorts].some(x=>x===null))continue;
+    out.set(symbol,{symbol,reportDate,openInterest,noncommercialLongs,noncommercialShorts});
+  }
+  if(out.size!==Object.keys(cotSymbols).length)throw new Error('CFTC market rows are incomplete');
+  return Array.from(out.values()).sort((a,b)=>a.symbol.localeCompare(b.symbol));
+}
+async function refreshCOT(env) {
+  const now=new Date(),today=now.toISOString().slice(0,10), previous=await getCOT(env);
+  if(previous?.day>=today)return;
+  const url=new URL(cotEndpoint);
+  url.searchParams.set('$select','cftc_contract_market_code,report_date_as_yyyy_mm_dd,open_interest_all,noncomm_positions_long_all,noncomm_positions_short_all');
+  url.searchParams.set('$where',"cftc_contract_market_code in ('13874U','209747','124608')");
+  url.searchParams.set('$order','report_date_as_yyyy_mm_dd DESC');
+  url.searchParams.set('$limit','24');
+  let next;
+  try {
+    const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(6000),headers:{accept:'application/json'}});
+    if(!response.ok||!response.headers.get('content-type')?.includes('application/json'))throw new Error('CFTC unavailable');
+    const body=await response.text();
+    if(body.length>24000)throw new Error('CFTC response was too large');
+    const rows=normalizeCOT(JSON.parse(body),today);
+    next={rows,checkedAt:now.toISOString(),status:'ok'};
+  } catch {
+    next={rows:previous?.rows??[],checkedAt:now.toISOString(),status:'unavailable'};
+  }
+  await env.STATE.prepare('INSERT INTO orbital_cot(id,day,value) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET day=excluded.day,value=excluded.value WHERE excluded.day>orbital_cot.day').bind(today,JSON.stringify(next)).run();
+}
+async function corpusCatalog(env) {
+  let stored=[];
+  try {const result=await env.STATE.prepare('SELECT * FROM orbital_corpus_state').all();stored=result.results;} catch {}
+  return corpusSources.map(([dataset,title,source,extra])=>{
+    const row=stored.find(r=>r.dataset===dataset);
+    return {dataset,title,source,rights:'U.S. government information, public domain; acknowledge CFTC',rightsSource:corpusRights,unit:'weekly aggregate futures positioning, not quotes or order flow',featureColumns:['source_row_id','report_datetime_as_published','contract_market_code','open_interest',...extra],storedRows:row?.row_count??0,complete:!!row?.complete,newest:row?.newest??null,oldest:row?.oldest??null,checkedAt:row?.checked_at??null};
+  });
+}
+async function readCorpusPage(env,url) {
+  const dataset=url.searchParams.get('dataset'),after=url.searchParams.get('after')??'';
+  if(!corpusSources.some(([id])=>id===dataset)||!/^[A-Za-z0-9+_.-]{0,32}$/.test(after))throw bad(400,'Supply a listed dataset and a valid page cursor.');
+  const catalog=(await corpusCatalog(env)).find(r=>r.dataset===dataset);
+  if(!catalog.storedRows)return {catalog,page:[],nextCursor:null,modelTraining:false};
+  const qr=await env.STATE.prepare('SELECT page_key,payload FROM orbital_corpus_pages WHERE dataset=? AND page_key>? ORDER BY page_key LIMIT 1').bind(dataset,after).first();
+  return {catalog,page:qr?JSON.parse(qr.payload):[],nextCursor:qr?.page_key??null,modelTraining:false};
+}
+async function backfillCorpus(env,slot) {
+  await env.STATE.batch([env.STATE.prepare(corpusStateSql),env.STATE.prepare(corpusPageSql)]);
+  const state=await env.STATE.prepare('SELECT * FROM orbital_corpus_state').all();
+  const initial=slot%corpusSources.length;
+  const ordered=[...corpusSources.slice(initial),...corpusSources.slice(0,initial)];
+  const target=ordered.find(([dataset])=>!state.results.find(r=>r.dataset===dataset)?.complete);
+  if(!target)return;
+  const [dataset,,,extra]=target;
+  const older=state.results.find(r=>r.dataset===dataset);
+  if(older?.slot>=slot)return;
+  const fields=['id','report_date_as_yyyy_mm_dd','cftc_contract_market_code','open_interest_all',...extra];
+  const url=new URL('https://publicreporting.cftc.gov/resource/'+dataset+'.json');
+  const validDate=s=>typeof s==='string'&&/^\d{4}-\d{2}-\d{2}T00:00:00\.000$/.test(s);
+  const validId=s=>typeof s==='string'&&/^[A-Za-z0-9+_.-]{1,32}$/.test(s);
+  url.searchParams.set('$select',fields.join(','));
+  url.searchParams.set('$order','report_date_as_yyyy_mm_dd DESC,id DESC');
+  url.searchParams.set('$limit',String(corpusLimit));
+  if(older?.cursor_id) {
+    if(!validDate(older.cursor_date)||!validId(older.cursor_id))throw Error('Corpus cursor malformed');
+    const d=older.cursor_date,i=older.cursor_id;
+    url.searchParams.set('$where',`report_date_as_yyyy_mm_dd < '${d}' OR (report_date_as_yyyy_mm_dd = '${d}' AND id < '${i}')`);
+  }
+  const r=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(6000),headers:{accept:'application/json'}});
+  if(!r.ok||!r.headers.get('content-type')?.includes('application/json'))throw Error('CFTC archive unavailable');
+  const text=await r.text();
+  if(text.length>300000)throw Error('CFTC archive exceeded page cap');
+  const records=JSON.parse(text);
+  if(!Array.isArray(records)||records.length>corpusLimit)throw Error('Unexpected CFTC archive payload');
+  const seen=new Set(older?.cursor_id?[older.cursor_id]:[]);
+  const packed=records.map((record,index)=>{
+    const [id,date,code,...vals]=fields.map(k=>record?.[k]??null);
+    if(!validDate(date)||!validId(id)||typeof code!=='string'||!/^[A-Za-z0-9+_.-]{1,16}$/.test(code))throw Error('Invalid CFTC archive identity');
+    const p=index===0?(older?.cursor_id?{id:older.cursor_id,report_date_as_yyyy_mm_dd:older.cursor_date}:null):records[index-1];
+    // The provider applies its own ID collation in both ORDER BY and the cursor filter.
+    if(seen.has(id)||(p&&date>p.report_date_as_yyyy_mm_dd))throw Error('Invalid CFTC page ordering');
+    seen.add(id);
+    const numeric=vals.map(v=>v===null?null:typeof v==='string'&&/^\d{1,12}$/.test(v)?Number(v):null);
+    if(numeric[0]===null)throw Error('Invalid CFTC open interest');
+    return [id,date,code,...numeric];
+  });
+  const last=packed.at(-1), key=older?.cursor_id??'initial', total=(older?.row_count??0)+packed.length;
+  if(total>400000)throw Error('Corpus safety cap reached');
+  const q=env.STATE.prepare('INSERT INTO orbital_corpus_state(dataset,slot,cursor_date,cursor_id,row_count,complete,newest,oldest,checked_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset) DO UPDATE SET slot=excluded.slot,cursor_date=excluded.cursor_date,cursor_id=excluded.cursor_id,row_count=excluded.row_count,complete=excluded.complete,newest=excluded.newest,oldest=excluded.oldest,checked_at=excluded.checked_at WHERE excluded.slot>orbital_corpus_state.slot AND orbital_corpus_state.row_count=?').bind(dataset,slot,last?.[1]??older?.cursor_date??null,last?.[0]??older?.cursor_id??null,total,packed.length<corpusLimit?1:0,older?.newest??packed[0]?.[1]?.slice(0,10)??null,last?.[1]?.slice(0,10)??older?.oldest??null,new Date().toISOString(),older?.row_count??0);
+  const batch=[];
+  if(last)batch.push(env.STATE.prepare('INSERT OR IGNORE INTO orbital_corpus_pages(dataset,page_key,row_count,payload) VALUES(?,?,?,?)').bind(dataset,key,packed.length,JSON.stringify(packed)));
+  batch.push(q);
+  await env.STATE.batch(batch);
+}
 async function askAI(env,q,context) {
   if(!env.AI) throw bad(503,'Workers AI binding is unavailable.');
   await ensure(env);
@@ -168,6 +287,11 @@ async function scheduled(event,env) {
     env.STATE.prepare('INSERT OR IGNORE INTO orbital_board(slot,value) VALUES(?,?)').bind(slot,JSON.stringify(post)),
     env.STATE.prepare('DELETE FROM orbital_board WHERE slot<=?').bind(slot-96)
   ]);
+  // Optional public weekly positioning. It cannot affect the simulation, board or market-feed state.
+  if(!previous?.waterfall || slot%4===0) {
+    try { await env.STATE.prepare(cotSql).run(); await refreshCOT(env); } catch {}
+  }
+  try { await backfillCorpus(env,slot); } catch {}
 }
 
 function page() {
@@ -184,6 +308,8 @@ function page() {
 <section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">MNQ waterfall and replay</h2><output id="waterfall" aria-live="polite">Market waterfall: awaiting an authorized data feed.</output><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://github.com/Javan2297/futures-signal-ledger" rel="noopener noreferrer">Futures Signal Ledger format and source</a></p></section>
 <section class="panel" aria-labelledby="feed"><div class="heading"><div class="kicker">05 / Terminal relay</div><h2 id="feed">Inspect feeder routing</h2><p>One terminal anchor and four modeled actions, without a local terminal.</p></div><form id="feeder"><label>Terminal line<input name="line" maxlength="200" value="MNQ orderflow pulse" required></label><button>Inspect routing</button></form><output id="packet" aria-live="polite">No input routed yet.</output></section>
 <section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Model handoffs</div><h2 id="board-title">Message board</h2><p>Scheduled simulation notes pass between the four model roles. Some posts include a separately labeled Workers AI note. Latest 16 shown.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
+<section class="panel wide" aria-labelledby="cot-title"><div class="heading"><div class="kicker">07 / Public data</div><h2 id="cot-title">CFTC weekly futures positioning</h2><p>Official reporting dates and aggregate contract counts. No prices, bid/ask depth, trades, or live order flow. This does not feed the simulations or AI.</p></div><output id="cot" aria-live="polite">Checking published positioning…</output><p class="foot"><a href="https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww" rel="noopener noreferrer">CFTC Traders Report, futures only</a></p></section>
+<section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables, collected in the background. These are weekly position reports, not a price/depth feed. Collection does not train either model.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
 </div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
 <script nonce="${nonce}">
 const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400};
@@ -197,6 +323,10 @@ call('/api/status').then(x=>{
   $('waterfall').textContent='Market waterfall: awaiting an authorized MNQ feed. No live quotes, price change, altitude, or AI market observation.';
 }).catch(e=>{$('status').textContent=e.message;$('coverage').textContent='Could not load model coverage.';});
 call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?'Workers AI research note: '+p.aiNote:''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
+call('/api/cftc').then(x=>{const count=n=>new Intl.NumberFormat().format(n);const data=x.data;
+  $('cot').textContent=data?.rows.length?[...(data.status==='ok'?[]:['Latest refresh failed; showing the last published snapshot.']),...data.rows.map(r=>r.symbol+' · '+r.reportDate+' · Open interest '+count(r.openInterest)+' · Noncommercial longs '+count(r.noncommercialLongs)+' / shorts '+count(r.noncommercialShorts))].join('\\n'):'No published snapshot saved yet. The cloud checks at most once per UTC day.';
+}).catch(e=>$('cot').textContent=e.message);
+call('/api/corpus').then(x=>{$('corpus').textContent=x.datasets.map(d=>d.title+' · '+new Intl.NumberFormat().format(d.storedRows)+' rows stored'+(d.oldest?' · '+d.oldest+' to '+d.newest:'')+' · '+(d.complete?'backfill complete':'backfill pending or in progress')+' · public domain, source CFTC').join('\\n');}).catch(e=>$('corpus').textContent=e.message);
 bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude'))};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
 bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('question'),simulation:selected});return r.answer;});
 bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
@@ -211,6 +341,9 @@ export default {scheduled,async fetch(request,env,ctx){
     if(!ctx.access) return json({error:'Sign in through Orbital Cloudflare Access.'},403);
     if(request.method==='GET') {
       if(path==='/')return page();
+      if(path==='/api/corpus/page')return json(await readCorpusPage(env,url));
+      if(path==='/api/corpus')return json({datasets:await corpusCatalog(env),modelTraining:false,tradeExecution:false});
+      if(path==='/api/cftc')return json({data:await getCOT(env),source:cotSource,kind:'weekly_positioning',hasQuotes:false,hasOrderFlow:false,tradeExecution:false});
       if(path==='/api/board')return json({posts:await getBoard(env),simulation:true,tradeExecution:false});
       if(path==='/api/status'){const [state,lab]=await Promise.all([getState(env),getLab(env)]);return json({release:RELEASE,state,lab,market:noMarket,tradeExecution:false});}
       return json({error:'Not found.'},404);
