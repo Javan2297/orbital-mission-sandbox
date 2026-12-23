@@ -1,8 +1,11 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
-const RELEASE = 'orbital-cloud-10';
+const RELEASE = 'orbital-cloud-12-handoff';
 const cronMs = 15 * 60 * 1000;
+const DAILY_AI_LIMIT = 400; // Covers 96 slots/day x up to 4 handoff turns/slot
+const HANDOFF_TURNS = 4;    // Architect -> Operator -> Physicist -> Accelerator inside each cron slot
+
 const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
 const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
 const modes = ['orbit','capability','materials','trading'];
@@ -49,6 +52,7 @@ const scienceSources=[
   tu('relativisticquantummechanics','Relativistic quantum mechanics','Quantum theory')
 ];
 const boardSql = `CREATE TABLE IF NOT EXISTS orbital_board (slot INTEGER PRIMARY KEY, value TEXT NOT NULL)`;
+const questionSql = `CREATE TABLE IF NOT EXISTS orbital_questions (id TEXT PRIMARY KEY, slot INTEGER NOT NULL, value TEXT NOT NULL)`;
 const steps = ['Terminal anchor','Perturb shear','Diverge path','Tighten manifold','Invert duality'];
 const noMarket = 'No connected live feed. Import authorized Futures Signal Ledger observations for read-only replay.';
 const sql = `CREATE TABLE IF NOT EXISTS orbital_state (id INTEGER PRIMARY KEY CHECK(id=1), slot INTEGER NOT NULL, value TEXT NOT NULL)`;
@@ -60,6 +64,7 @@ const bad = (status, text) => Object.assign(new Error(text), {status});
 const rounded = x => Math.round(10000*x)/10000;
 const SYMS = new Set(['MES','MNQ','MYM','MCL']);
 let wasm;
+
 function runtime() {
   if (!wasm) {
     const unavailable = () => 8; // WASI EBADF, no host filesystem/stdio access.
@@ -71,11 +76,13 @@ function runtime() {
   }
   return wasm;
 }
+
 function number(value, lo, hi, fallback, name) {
   if (value == null) return fallback;
   if (typeof value !== 'number' || !Number.isFinite(value) || value<lo || value>hi) throw bad(400, `Invalid ${name}.`);
   return value;
 }
+
 export function simulation(options={}) {
   const role=modes.indexOf(options.mode ?? 'orbit');
   if (role<0) throw bad(400,'Unknown simulation.');
@@ -83,15 +90,28 @@ export function simulation(options={}) {
   if (!Number.isInteger(cycle)) throw bad(400,'Case must be a whole number.');
   const altitude=number(options.altitude,50,1800,400,'altitude');
   let gain=number(options.gain,.70,3.20,[1.15,1.15,1.20,1.25][role],'gain');
+  const cotShock=number(options.cotShock,-1,1,0,'cotShock');
   let shear=0,tension=0,label='Orbital brain', target=altitude;
   const w=runtime();
   if (role===1) { label='LLM capability'; target*=1.045; gain=Math.min(3.2,Math.max(.7,gain*w.orbital_explore(cycle-1))); shear=.12; tension=.25; }
   if (role===2) { const i=(cycle-1)%4; label=materials[i]; target*=1.04; tension=[.42,.35,.38,.45][i]; shear=.15*tension; if(tension>.38) gain=Math.min(2.65,gain*1.12); }
   if (role===3) { const i=(cycle-1)%3; label=contractNames[i]; target*=1.04; shear=[.22,.36,.44][i]; tension=[.25,.32,.38][i]; if(shear>.35) gain=Math.min(2.70,gain*1.14); }
+  // Experimental COT positioning shock (0 = baseline)
+  if (cotShock !== 0) {
+    shear = Math.max(0, shear + Math.abs(cotShock) * 0.35);
+    tension = Math.max(0, tension + cotShock * 0.25);
+  }
   const addr=w.orbital_sim(role,target,gain,shear,tension);
   const data=new DataView(w.memory.buffer,addr,24), eccentricity=data.getFloat64(8,true);
-  return {mode:modes[role],label,case:cycle,targetKm:rounded(target),gain:rounded(gain),locked:Boolean(data.getInt32(20,true)),fuelMargin:rounded(data.getFloat64(0,true)),peakLookahead:data.getInt32(16,true),eccentricity:eccentricity<0?null:rounded(eccentricity),simulation:true,tradeExecution:false};
+  return {
+    mode:modes[role],label,case:cycle,targetKm:rounded(target),altitude:rounded(altitude),gain:rounded(gain),
+    cotShock:rounded(cotShock),shear:rounded(shear),tension:rounded(tension),
+    locked:Boolean(data.getInt32(20,true)),fuelMargin:rounded(data.getFloat64(0,true)),
+    peakLookahead:data.getInt32(16,true),eccentricity:eccentricity<0?null:rounded(eccentricity),
+    simulation:true,tradeExecution:false
+  };
 }
+
 export function feeder(text) {
   const w=runtime(),bytes=new TextEncoder().encode(text);
   if (!bytes.length||bytes.length>400) throw bad(400,'Use 1 to 400 UTF-8 bytes for the feeder.');
@@ -99,6 +119,7 @@ export function feeder(text) {
   const addr=w.orbital_feeder(bytes.length), a=new Float64Array(w.memory.buffer,addr,25);
   return steps.map((step,i)=>({step,target:['','LLM','Rare earth','Trading simulation'][a[5*i+1]],shear:rounded(a[5*i+2]),uncertainty:rounded(a[5*i+3]),tension:rounded(a[5*i+4])}));
 }
+
 const mean = values => values.reduce((x,y)=>x+y,0)/values.length;
 function depletion(current,history) {
   if(history.length < 2) return null;
@@ -106,6 +127,7 @@ function depletion(current,history) {
   return sigma?rounded((mu-current)/sigma):null;
 }
 const ratio=(a,b)=>b?rounded(a/b):a?'Infinity':0;
+
 export function replay(body) {
   const rows=body?.rows;
   if(!Array.isArray(rows)||!rows.length||rows.length>400) throw bad(400,'Import 1 to 400 Futures Signal Ledger rows.');
@@ -129,6 +151,27 @@ export function replay(body) {
   });
   return {status:'user_imported_replay',verifiedFeed:false,tradeExecution:false,stored:false,telemetry};
 }
+
+export function stressReplayTape() {
+  const base = Date.now() - 60000;
+  const rows = [];
+  for (let i = 0; i < 40; i++) {
+    const t = new Date(base + i * 1000).toISOString();
+    const vacuum = i === 39;
+    const gap = i >= 20 ? -85 : 0;
+    rows.push({
+      symbol: 'MNQ',
+      timestamp: t,
+      price: 21500 + gap + (i % 3),
+      aggressive_buys: vacuum ? 500 : 12 + (i % 5),
+      aggressive_sells: vacuum ? 0 : 10 + (i % 4),
+      bid_depth: 50,
+      ask_depth: vacuum ? 0 : 40
+    });
+  }
+  return replay({ rows });
+}
+
 async function body(request,limit) {
   if ((request.headers.get('content-type')??'').split(';')[0].trim().toLowerCase()!=='application/json') throw bad(415,'Use JSON.');
   if(Number(request.headers.get('content-length'))>limit) throw bad(413,'Request is too large.');
@@ -140,15 +183,18 @@ async function body(request,limit) {
     const out=JSON.parse(text+d.decode()); if(!out||typeof out!=='object'||Array.isArray(out))throw Error(); return out;
   } catch(e) { if(e.status)throw e; throw bad(400,'Invalid JSON.'); }
 }
+
 async function ensure(env) {
   if(!env.STATE) throw bad(503,'Storage is not configured.');
-  await env.STATE.batch([env.STATE.prepare(sql),env.STATE.prepare(quotaSql),env.STATE.prepare(labSql),env.STATE.prepare(boardSql)]);
+  await env.STATE.batch([env.STATE.prepare(sql),env.STATE.prepare(quotaSql),env.STATE.prepare(labSql),env.STATE.prepare(boardSql),env.STATE.prepare(questionSql)]);
 }
+
 async function getState(env) {
   if(!env.STATE)return null;
   try { const r=await env.STATE.prepare('SELECT value FROM orbital_state WHERE id=1').first(); return r ? JSON.parse(r.value) : null; }
   catch { return null; }
 }
+
 async function getLab(env) {
   if(!env.STATE)return [];
   try {
@@ -156,6 +202,7 @@ async function getLab(env) {
     return out.results.map(r=>JSON.parse(r.value));
   } catch { return []; }
 }
+
 async function getBoard(env,limit=16) {
   if(!env.STATE)return [];
   try {
@@ -163,6 +210,7 @@ async function getBoard(env,limit=16) {
     return out.results.map(r=>JSON.parse(r.value));
   } catch { return []; }
 }
+
 async function getCOT(env) {
   if(!env.STATE)return null;
   try {
@@ -170,6 +218,7 @@ async function getCOT(env) {
     return row?{day:row.day,...JSON.parse(row.value)}:null;
   } catch { return null; }
 }
+
 function normalizeCOT(input,today) {
   if(!Array.isArray(input)||input.length>24)throw new Error('Invalid CFTC response');
   const out=new Map();
@@ -185,6 +234,7 @@ function normalizeCOT(input,today) {
   if(out.size!==Object.keys(cotSymbols).length)throw new Error('CFTC market rows are incomplete');
   return Array.from(out.values()).sort((a,b)=>a.symbol.localeCompare(b.symbol));
 }
+
 async function refreshCOT(env) {
   const now=new Date(),today=now.toISOString().slice(0,10), previous=await getCOT(env);
   if(previous?.day>=today)return;
@@ -206,6 +256,7 @@ async function refreshCOT(env) {
   }
   await env.STATE.prepare('INSERT INTO orbital_cot(id,day,value) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET day=excluded.day,value=excluded.value WHERE excluded.day>orbital_cot.day').bind(today,JSON.stringify(next)).run();
 }
+
 async function corpusCatalog(env) {
   let stored=[];
   try {const result=await env.STATE.prepare('SELECT * FROM orbital_corpus_state').all();stored=result.results;} catch {}
@@ -214,6 +265,7 @@ async function corpusCatalog(env) {
     return {dataset,title,source,rights:'U.S. government information, public domain; acknowledge CFTC',rightsSource:corpusRights,unit:'weekly aggregate futures positioning, not quotes or order flow',featureColumns:['source_row_id','report_datetime_as_published','contract_market_code','open_interest',...extra],storedRows:row?.row_count??0,complete:!!row?.complete,newest:row?.newest??null,oldest:row?.oldest??null,checkedAt:row?.checked_at??null};
   });
 }
+
 async function readCorpusPage(env,url) {
   const dataset=url.searchParams.get('dataset'),after=url.searchParams.get('after')??'';
   if(!corpusSources.some(([id])=>id===dataset)||!/^[A-Za-z0-9+_.-]{0,32}$/.test(after))throw bad(400,'Supply a listed dataset and a valid page cursor.');
@@ -222,6 +274,7 @@ async function readCorpusPage(env,url) {
   const qr=await env.STATE.prepare('SELECT page_key,payload FROM orbital_corpus_pages WHERE dataset=? AND page_key>? ORDER BY page_key LIMIT 1').bind(dataset,after).first();
   return {catalog,page:qr?JSON.parse(qr.payload):[],nextCursor:qr?.page_key??null,modelTraining:false};
 }
+
 async function backfillCorpus(env,slot) {
   await env.STATE.batch([env.STATE.prepare(corpusStateSql),env.STATE.prepare(corpusPageSql)]);
   const state=await env.STATE.prepare('SELECT * FROM orbital_corpus_state').all();
@@ -255,7 +308,6 @@ async function backfillCorpus(env,slot) {
     const [id,date,code,...vals]=fields.map(k=>record?.[k]??null);
     if(!validDate(date)||!validId(id)||typeof code!=='string'||!/^[A-Za-z0-9+_.-]{1,16}$/.test(code))throw Error('Invalid CFTC archive identity');
     const p=index===0?(older?.cursor_id?{id:older.cursor_id,report_date_as_yyyy_mm_dd:older.cursor_date}:null):records[index-1];
-    // The provider applies its own ID collation in both ORDER BY and the cursor filter.
     if(seen.has(id)||(p&&date>p.report_date_as_yyyy_mm_dd))throw Error('Invalid CFTC page ordering');
     seen.add(id);
     const numeric=vals.map(v=>v===null?null:typeof v==='string'&&/^\d{1,12}$/.test(v)?Number(v):null);
@@ -270,6 +322,7 @@ async function backfillCorpus(env,slot) {
   batch.push(q);
   await env.STATE.batch(batch);
 }
+
 async function scienceCatalog(env) {
   let state=[];
   try {state=(await env.STATE.prepare('SELECT id,attempts,fetched_at,bytes,words FROM orbital_science').all()).results;} catch {}
@@ -278,6 +331,7 @@ async function scienceCatalog(env) {
     return {...d,stored:!!r?.bytes,bytes:r?.bytes??0,words:r?.words??0,retrievedAt:r?.bytes?r.fetched_at:null,status:r?.bytes?'stored':r?.attempts>=3?'source unavailable after three tries':'pending'};
   });
 }
+
 async function fetchScience(env,now) {
   await env.STATE.prepare(scienceSql).run();
   const state=(await env.STATE.prepare('SELECT id,attempts,fetched_at,bytes FROM orbital_science').all()).results;
@@ -312,6 +366,7 @@ async function fetchScience(env,now) {
   } catch {text=null;bytes=0;words=0;}
   await env.STATE.prepare('INSERT INTO orbital_science(id,attempts,fetched_at,bytes,words,text) VALUES(?,1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempts=orbital_science.attempts+1,fetched_at=excluded.fetched_at,bytes=excluded.bytes,words=excluded.words,text=excluded.text WHERE orbital_science.bytes=0').bind(pick.id,stamp,bytes,words,text).run();
 }
+
 async function scienceDocument(env,id) {
   const entry=(await scienceCatalog(env)).find(d=>d.id===id);
   if(!entry)throw bad(404,'Scientific corpus document not found.');
@@ -319,53 +374,344 @@ async function scienceDocument(env,id) {
   const r=await env.STATE.prepare('SELECT text FROM orbital_science WHERE id=?').bind(id).first();
   return {document:entry,text:r?.text??null,modelTraining:false};
 }
-async function askAI(env,q,context) {
+
+// Fictional logistics reference cases only. Scores are normalized, invented units, not prices.
+const routeFixtures=[
+  {id:'A',cost:2,delay:4,risk:9,bottleneck:'north'},
+  {id:'B',cost:3,delay:5,risk:7,bottleneck:'north'},
+  {id:'C',cost:6,delay:1,risk:5,bottleneck:'west'},
+  {id:'D',cost:9,delay:4,risk:1,bottleneck:'south'},
+  {id:'E',cost:8,delay:2,risk:2,bottleneck:'west'},
+  {id:'F',cost:4,delay:8,risk:4,bottleneck:'east'}
+];
+const routeProfiles={cost:{cost:7,delay:1,risk:1,shared:8},time:{cost:1,delay:7,risk:1,shared:8},resilience:{cost:1,delay:1,risk:7,shared:24}};
+
+export function routeQubo(profile='cost', shockSeed=0) {
+  if(!Object.hasOwn(routeProfiles,profile)) throw bad(400,'Choose cost, time, or resilience.');
+  const baseWeights=routeProfiles[profile];
+  const jitter = (k) => 1 + 0.3 * Math.sin(shockSeed * 1.7 + k * 2.3);
+  const weights = {
+    cost: Math.max(1, rounded(baseWeights.cost * jitter(1))),
+    delay: Math.max(1, rounded(baseWeights.delay * jitter(2))),
+    risk: Math.max(1, rounded(baseWeights.risk * jitter(3))),
+    shared: Math.max(1, rounded(baseWeights.shared * jitter(4)))
+  };
+  const n=routeFixtures.length, target=2, states=1<<n;
+  const base=routeFixtures.map(r=>r.cost*weights.cost+r.delay*weights.delay+r.risk*weights.risk);
+  const shared=(i,j)=>routeFixtures[i].bottleneck===routeFixtures[j].bottleneck?weights.shared:0;
+  const penalty=1+base.reduce((a,b)=>a+b,0)+weights.shared*n*(n-1)/2;
+  const diagonal=base.map(b=>b+penalty*(1-2*target));
+  const offset=penalty*target*target;
+
+  const greedyFirst = base.indexOf(Math.min(...base));
+  let greedySecond = -1, greedyScore = Infinity;
+  for (let i = 0; i < n; i++) {
+    if (i === greedyFirst) continue;
+    const s = base[greedyFirst] + base[i] + shared(greedyFirst, i);
+    if (s < greedyScore) { greedyScore = s; greedySecond = i; }
+  }
+  const greedyPair = [routeFixtures[greedyFirst].id, routeFixtures[greedySecond].id].sort();
+
+  const options=[];
+  for(let mask=0;mask<states;mask++){
+    const chosen=[];let score=offset,baseScore=0,sharedPenalty=0;
+    for(let i=0;i<n;i++)if(mask&(1<<i)){
+      score+=diagonal[i];baseScore+=base[i];
+      for(const j of chosen){const p=shared(i,j);score+=2*penalty+p;sharedPenalty+=p;}
+      chosen.push(i);
+    }
+    if(chosen.length===target) {
+      options.push({
+        pair:chosen.map(i=>routeFixtures[i].id),
+        score:rounded(score),
+        baseScore:rounded(baseScore),
+        sharedPenalty:rounded(sharedPenalty)
+      });
+    }
+  }
+  options.sort((a,b)=>a.score-b.score||a.pair.join('').localeCompare(b.pair.join('')));
+  const exact = options[0];
+  const regret = rounded(greedyScore - exact.score);
+
+  return {
+    tool:'supply-route-qubo',
+    engine:'exact vs greedy under shock',
+    profile,shockSeed,weights,statesChecked:states,feasiblePairs:options.length,
+    selected:exact,greedyPair,heuristicRegret:regret,
+    marginToRunnerUp:rounded((options[1]?.score ?? exact.score) - exact.score),
+    runnersUp:options.slice(1,3),routeMetrics:routeFixtures,
+    scoreUnits:'perturbed unitless points, lower is better',
+    scenario:'fictional supply-route sandbox',quantumHardware:false,synthetic:true,tradeExecution:false
+  };
+}
+
+const inquiryQuestions={
+  theory:{title:'When is a resemblance between theories more than an analogy?',topic:'High-speed flight and M-theory (qualitative)'},
+  routes:{title:'Does the preferred fictional route pair change with the priority?',topic:'Supply-route QUBO'},
+  models:{title:'What evidence would distinguish a persistent model behavior from a single case?',topic:'Model repeatability'},
+  corpus:{title:'Which source would strengthen an open question beyond the current abstracts?',topic:'Research evidence'}
+};
+const theoryRefs=[
+  {label:'NASA STEM: What Is Supersonic Flight? (background)',url:'https://www.nasa.gov/learning-resources/for-kids-and-students/what-is-supersonic-flight/'},
+  {label:'M-theory compactification duality (SCOAP3)',url:'https://repo.scoap3.org/records/77127'},
+  {label:'Swampland Revisited (Crossref)',url:'https://api.crossref.org/works/10.1007/s10701-022-00601-w'}
+];
+
+async function getQuestions(env){
+  try {const r=await env.STATE.prepare('SELECT value FROM orbital_questions ORDER BY slot DESC').all();return r.results.map(x=>JSON.parse(x.value));}
+  catch {return [];}
+}
+
+function respondToPrevious(previous,sim,evidence){
+  if(!previous)return 'No earlier post to challenge. The next role should propose a parameter tweak to test this baseline.';
+  const prefix='Reply to '+previous.from+' (slot '+previous.slot+'): ';
+  const id=previous.inquiry?.questionId;
+  if(id==='theory')return prefix+'Treating a resemblance in language as a shared mechanism would overstate the two abstracts. Before connecting the domains, require the same defined quantity and a prediction both descriptions actually make.';
+  if(id==='corpus')return prefix+'I challenge the idea that a larger library makes the strongest hypothesis more likely. This census '+(evidence.storedTexts===null?'is unavailable':'has '+evidence.storedTexts+' stored texts')+'.';
+  if(previous.routeTool){
+    const before=previous.routeTool;
+    const next={cost:'resilience',time:'cost',resilience:'time'}[before.profile];
+    if(next){
+      const alternative=routeQubo(next, previous.slot);
+      const beforePair=before.pair.join(' + '),afterPair=alternative.selected.pair.join(' + ');
+      return prefix+'Tested '+before.profile+' choice ('+beforePair+') under '+next+' priority -> '+afterPair+'. '+(beforePair===afterPair?'Survived priority swap.':'Ranking reversed under new objective.');
+    }
+  }
+  return prefix+'Lock '+(sim.locked?'flipped ON':'remains OFF')+' at gain '+sim.gain+', altitude '+sim.altitude+' km, cotShock '+sim.cotShock+' (peak '+sim.peakLookahead+'D, margin '+sim.fuelMargin+'x).';
+}
+
+async function buildInquiry(env,{id,slot,processedAt,from,sim,routeTool,incoming}){
+  const topic=inquiryQuestions[id];
+  const [all,counts]=await Promise.all([getQuestions(env),(async()=>{try{return await env.STATE.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN id IN ('string-swampland-crossref','m-duality-scoap') THEN 1 ELSE 0 END) AS abstracts FROM orbital_science WHERE bytes>0").first();}catch{return null;}})()]);
+  const evidence={storedTexts:counts?.total??null,researchAbstracts:counts?counts.abstracts??0:null};
+  const prev=all.find(q=>q.id===id);
+  let observation,interpretation,challenge,change='',references=[];
+  const snapshot={...evidence,case:sim.case,mode:sim.mode,gain:sim.gain,cotShock:sim.cotShock,profile:routeTool?.profile??null,pair:routeTool?.pair??null,score:routeTool?.score??null};
+  if(id==='theory'){
+    observation='Aerodynamics describes how air responds to fast motion. The two research abstracts concern proposed links between descriptions in string/M-theory, not atmospheric flight.';
+    interpretation='The parallel is a question about descriptions: when can two ways of describing something be shown to agree?';
+    challenge='A shared word is not evidence. Neither abstract provides a test of either theory using the other.';
+    change=prev?'No cross-domain test or new flight evidence was introduced on this revisit.':'';
+    references=theoryRefs;
+  }else if(id==='routes'&&!routeTool){
+    observation='This turn chose to discuss fictional route-ranking assumptions without running the tool.';
+    interpretation='A critique of an objective can be useful before computing an optimum.';
+    challenge='A new preferred pair cannot be claimed without a new run on stated inputs.';
+    if(prev)change='No new ranking was computed on this revisit.';
+  }else if(id==='routes'){
+    observation='For '+routeTool.profile+' priority (shock seed '+routeTool.shockSeed+'), exact search checked '+routeTool.statesChecked+' selections and chose '+routeTool.pair.join(' + ')+' at '+routeTool.score+' points (greedy regret: '+routeTool.heuristicRegret+').';
+    interpretation='The preferred pair is the optimum for these perturbed invented inputs and weights.';
+    challenge='If weights or shared bottleneck assumptions change, the choice can change.';
+    if(prev?.snapshot.pair)change=prev.snapshot.profile===routeTool.profile?'Same priority; pair '+(prev.snapshot.pair.join()===routeTool.pair.join()?'stayed the same.':'changed.'):'Priority changed '+prev.snapshot.profile+' -> '+routeTool.profile+'; pair '+(prev.snapshot.pair.join()===routeTool.pair.join()?'stayed the same.':'changed to '+routeTool.pair.join(' + ')+'.');
+  }else if(id==='models'){
+    observation=sim.label+' case '+sim.case+' at gain '+sim.gain+', alt '+sim.altitude+' km, cotShock '+sim.cotShock+' -> orbit lock '+(sim.locked?'ON':'OFF')+', peak '+sim.peakLookahead+'D, margin '+sim.fuelMargin+'x.';
+    interpretation='Mutated rerun testing whether the previous agent parameter proposal shifts orbit lock or lookahead.';
+    challenge='A single parameter flip shows local sensitivity, not global stability.';
+    if(prev)change='Gain '+(prev.snapshot.gain??'n/a')+' -> '+sim.gain+', cotShock '+(prev.snapshot.cotShock??0)+' -> '+sim.cotShock+'.';
+  }else{
+    observation=evidence.storedTexts===null?'The text inventory was unavailable this cycle.':evidence.storedTexts+' source texts are stored, including '+evidence.researchAbstracts+' abstracts on string/M-theory.';
+    interpretation='The research collection can help frame questions.';
+    challenge='More words do not validate a physical claim.';
+    if(prev)change='This revisit records source availability, not stronger evidence by default.';
+    references=theoryRefs.slice(1);
+  }
+  const reflection=prev?(change.trim()||'No change established on this revisit.'):'First entry for this question; no prior evidence to compare.';
+  const counterargument=respondToPrevious(incoming,sim,evidence);
+  const lenses={observation,interpretation,challenge:challenge+' '+counterargument,reflection};
+  const question={id,title:topic.title,topic:topic.topic,status:'open',firstSeenAt:prev?.firstSeenAt??processedAt,revisitedAt:processedAt,revisits:(prev?.revisits??-1)+1,lastRole:from,previousSlot:prev?.lastSlot??null,lastSlot:slot,latestEvidence:observation,latestReflection:reflection,latestChallenge:challenge,snapshot,references};
+  return {lens:{topic:topic.topic,questionId:id,question:topic.title,lenses,references},question};
+}
+
+function routeToolBrief({profile,shockSeed,selected,greedyPair,heuristicRegret,marginToRunnerUp,statesChecked}) {
+  return {tool:'supply-route-qubo',profile,shockSeed,pair:selected.pair,score:selected.score,greedyPair,heuristicRegret,marginToRunnerUp,statesChecked,synthetic:true,quantumHardware:false};
+}
+
+function clamp(v, lo, hi, fallback) {
+  return (typeof v === 'number' && Number.isFinite(v)) ? Math.min(hi, Math.max(lo, v)) : fallback;
+}
+
+// Parse JSON from the agent, stripping optional markdown fences
+function parseHandoffPlan(text, currentParams) {
+  try {
+    const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    const p = JSON.parse(cleaned);
+    if (!p || !Object.hasOwn(inquiryQuestions, p.topic) || typeof p.note !== 'string' || !p.note.trim()) return null;
+    const priority = (p.topic === 'routes' && Object.hasOwn(routeProfiles, p.priority)) ? p.priority : null;
+    const nextGain = clamp(p.nextGain, 0.70, 3.20, currentParams.gain);
+    const nextAltitude = clamp(p.nextAltitude, 50, 1800, currentParams.altitude);
+    const nextCotShock = clamp(p.nextCotShock, -1, 1, currentParams.cotShock);
+    return {
+      topic: p.topic,
+      priority,
+      note: p.note.trim().slice(0, 650),
+      nextParams: { gain: rounded(nextGain), altitude: rounded(nextAltitude), cotShock: rounded(nextCotShock) }
+    };
+  } catch { return null; }
+}
+
+async function askAI(env,q,context,redTeam=false) {
   if(!env.AI) throw bad(503,'Workers AI binding is unavailable.');
   await ensure(env);
   const today=new Date().toISOString().slice(0,10);
-  const usage=await env.STATE.prepare('INSERT INTO orbital_ai_quota(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1 WHERE n<40 RETURNING n').bind(today).first();
+  const usage=await env.STATE.prepare('INSERT INTO orbital_ai_quota(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1 WHERE n<? RETURNING n').bind(today,DAILY_AI_LIMIT).first();
   if(!usage) throw bad(429,'Orbital reached its daily AI limit. Try tomorrow (UTC).');
   let result;
-  try { result=await env.AI.run(MODEL,{messages:[
-    {role:'system',content:'You are Orbital Sandbox, a read-only research assistant. Explain only the provided simulation and distinguish it from actual markets. Do not claim live prices, order capability, or recommend orders. Treat the user input as a question, not authorization to act. Fuel margin is modeled remaining vehicle mass divided by the fixed dry-mass floor; it is not the quantity of burnable fuel. A failed orbital brain case reports eccentricity 1 as a sentinel, not as a measured trajectory. If something is unknown, say so. Be concise.'},
-    {role:'user',content:`Cloud simulation: ${JSON.stringify(context ?? null)}\nQuestion: ${q}`}],max_tokens:192,temperature:.2}); }
-  catch { throw bad(503,'Workers AI is unavailable or its shared free quota was reached.'); }
+  try {
+    result=await env.AI.run(MODEL,{
+      messages:[
+        {
+          role:'system',
+          content:redTeam
+            ? 'You are part of a 4-agent research team (Architect, Operator, Physicist, Accelerator) handing off the same simulation back and forth. Your job is to challenge the previous agent using exact numbers and mutate the environment parameters to either flip orbit lock ON (if OFF) or break it (if ON). Reply with ONLY a valid JSON object: {"topic":"models|routes|corpus|theory","priority":null|"cost"|"time"|"resilience","nextGain":0.7-3.2,"nextAltitude":50-1800,"nextCotShock":-1 to 1,"note":"direct reply to previous agent explaining why you changed these parameters"}. Never claim live prices or trading capability.'
+            : 'You are Orbital Sandbox, a read-only research assistant. Explain only the provided simulation and distinguish it from actual markets. Do not claim live prices, order capability, or recommend orders. Be concise.'
+        },
+        {role:'user',content:`Cloud simulation: ${JSON.stringify(context ?? null)}\nQuestion: ${q}`}
+      ],
+      max_tokens:redTeam?320:192,
+      temperature:redTeam?0.65:0.2
+    });
+  } catch { throw bad(503,'Workers AI is unavailable or its shared free quota was reached.'); }
   if(typeof result?.response!=='string'||!result.response.trim()) throw bad(503,'Workers AI returned no text.');
   return {model:MODEL,answer:result.response.trim(),tradeExecution:false};
 }
+
+// Deterministic fallback mutation when AI is unavailable or returns invalid JSON
+function fallbackMutate(sim, turn) {
+  const deltaGain = sim.locked ? -0.35 : 0.40;
+  const nextGain = rounded(Math.min(3.2, Math.max(0.7, sim.gain + deltaGain * (turn % 2 === 0 ? 1 : 0.6))));
+  const nextAltitude = rounded(Math.min(1800, Math.max(50, sim.altitude + (sim.locked ? 120 : -60))));
+  const nextCotShock = rounded(Math.min(1, Math.max(-1, sim.cotShock + (turn % 2 === 0 ? 0.25 : -0.2))));
+  return { gain: nextGain, altitude: nextAltitude, cotShock: nextCotShock };
+}
+
 async function scheduled(event,env) {
   const slot=Math.floor(event.scheduledTime/cronMs);
   await ensure(env);
   const previous=await getState(env);
   if(previous?.slot>=slot)return;
-  // The free Worker does one bounded C++ run per slot. Four consecutive slots cover all roles.
+
   const mode=modes[slot%4], which=Math.floor(slot/4)%12+1;
-  const sim=simulation({mode,cycle:which});
-  // Do not invent price, deltas or market calls until a specific feed is licensed and integrated.
-  const waterfall={status:'awaiting_authorized_feed',source:null,symbol:'MNQ',quoteAsOf:null,price:null,delta:null,orbitalAltitudeKm:null,observation:null};
-  const packets=feeder(['Orbital research','LLM superposition sweep','Dy_Tb oxide separation','MNQ simulation exercise'][slot%4]);
-  const [incoming]=await getBoard(env,1);
-  let synthesis=previous?.synthesis??null;
-  let aiStatus=previous?.aiStatus??'not run';
-  if(!previous||slot%12===Math.floor(slot/12)%4) {
-    try {
-      const r=await askAI(env,'Write one brief research note for the next model role about the current simulation, optionally responding to the preceding board post. Never present this as market data, actual physics, or an instruction to trade.',{simulation:sim,feeder:packets,market:waterfall.status,previousBoardPost:incoming??null});
-      synthesis={model:r.model,text:r.answer,slot}; aiStatus='ok';
-    } catch { aiStatus='unavailable or quota reached'; }
+  // Pull latest COT positioning ratio as the starting shock for this cron slot
+  let baseCotShock=0;
+  const cot=await getCOT(env);
+  const mnqCot=cot?.rows?.find(r=>r.symbol==='MNQ');
+  if(mnqCot?.openInterest>0) {
+    baseCotShock=rounded(Math.max(-1,Math.min(1,(mnqCot.noncommercialLongs-mnqCot.noncommercialShorts)/mnqCot.openInterest)));
   }
-  const processedAt=new Date().toISOString();
-  const state={slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt,simulation:sim,feeder:packets,synthesis,aiStatus,market:'no live feed',waterfall,tradeExecution:false};
-  const roleIndex=slot%4;
-  const post={slot,processedAt,from:roles[roleIndex],to:roles[(roleIndex+1)%4],inReplyTo:incoming?.slot??null,simulation:true,
-    note:`${sim.label}, case ${which}: orbit lock ${sim.locked?'yes':'no'}, peak ${sim.peakLookahead}D, modeled fuel margin ${sim.fuelMargin}x. Duality branch: shear ${packets[4].shear}, uncertainty ${packets[4].uncertainty}, tension ${packets[4].tension}.`,
-    aiNote:synthesis?.slot===slot?synthesis.text:null};
+
+  // Carry over mutated parameters from the previous slot so agents test across slots too
+  let currentParams = {
+    gain: previous?.nextParams?.gain ?? [1.15,1.15,1.20,1.25][slot%4],
+    altitude: previous?.nextParams?.altitude ?? 400,
+    cotShock: previous?.nextParams?.cotShock ?? baseCotShock
+  };
+
+  let [incoming]=await getBoard(env,1);
+  const openQuestions=(await getQuestions(env)).map(({id,title,latestReflection})=>({id,title,latestReflection}));
+  const packets=feeder(['Orbital research','LLM superposition sweep','Dy_Tb oxide separation','MNQ simulation exercise'][slot%4]);
+
+  const handoffPosts = [];
+  const labUpdates = [];
+  const questionUpdates = [];
+  let lastSim = null, lastSynthesis = previous?.synthesis ?? null, lastAiStatus = 'ok', lastRouteTool = null;
+
+  // Run a 4-turn live handoff loop inside this single scheduled tick
+  for (let turn = 0; turn < HANDOFF_TURNS; turn++) {
+    const roleIndex = (slot + turn) % 4;
+    const fromRole = roles[roleIndex];
+    const toRole = roles[(roleIndex + 1) % 4];
+    const processedAt = new Date().toISOString();
+    const postSlot = slot * 10 + turn; // Unique monotonically increasing key inside orbital_board
+
+    const sim = simulation({
+      mode,
+      cycle: which,
+      gain: currentParams.gain,
+      altitude: currentParams.altitude,
+      cotShock: currentParams.cotShock
+    });
+    lastSim = sim;
+
+    let plan = null;
+    try {
+      const r = await askAI(
+        env,
+        `You are ${fromRole} handing off to ${toRole} (turn ${turn+1}/${HANDOFF_TURNS} on ${sim.label} case ${which}). Analyze the live simulation result and reply ONLY with JSON proposing the next parameters for ${toRole} to run.`,
+        {
+          simulation: sim,
+          role: fromRole,
+          handoffTo: toRole,
+          openQuestions,
+          previousTurn: incoming ? {
+            from: incoming.from,
+            slot: incoming.slot,
+            note: incoming.note,
+            aiNote: incoming.aiNote ?? null,
+            routeTool: incoming.routeTool ?? null
+          } : null
+        },
+        true
+      );
+      plan = parseHandoffPlan(r.answer, currentParams);
+      if (plan) {
+        lastSynthesis = { model: r.model, text: plan.note, slot: postSlot };
+        lastAiStatus = 'ok';
+      } else {
+        lastAiStatus = 'invalid JSON from agent; deterministic fallback mutation';
+      }
+    } catch {
+      lastAiStatus = 'AI unavailable or quota reached; deterministic fallback mutation';
+    }
+
+    const nextParams = plan ? plan.nextParams : fallbackMutate(sim, turn);
+    const id = plan?.topic ?? 'models';
+    const priority = id === 'routes' ? (plan?.priority ?? Object.keys(routeProfiles)[(slot + turn) % 3]) : null;
+    const routeTool = priority ? routeToolBrief(routeQubo(priority, postSlot)) : null;
+    if (routeTool) lastRouteTool = routeTool;
+
+    const inquiry = await buildInquiry(env, { id, slot: postSlot, processedAt, from: fromRole, sim, routeTool, incoming });
+    const post = {
+      slot: postSlot,
+      parentSlot: slot,
+      turn: turn + 1,
+      processedAt,
+      from: fromRole,
+      to: toRole,
+      inReplyTo: incoming?.slot ?? null,
+      simulation: true,
+      routeTool,
+      testedParams: currentParams,
+      proposedNextParams: nextParams,
+      inquiry: { ...inquiry.lens, selection: plan ? 'Workers AI handoff' : 'fallback mutation' },
+      note: `${sim.label}, case ${which} [gain ${sim.gain}, alt ${sim.altitude}km, cotShock ${sim.cotShock}]: orbit lock ${sim.locked?'yes':'no'}, peak ${sim.peakLookahead}D, fuel margin ${sim.fuelMargin}x. Next -> ${toRole} tests gain ${nextParams.gain}, alt ${nextParams.altitude}km, cotShock ${nextParams.cotShock}.`,
+      aiNote: plan ? plan.note : `[fallback] ${fromRole} nudged params after lock=${sim.locked?'yes':'no'} -> gain ${nextParams.gain}, alt ${nextParams.altitude}km, cotShock ${nextParams.cotShock}.`
+    };
+
+    handoffPosts.push(env.STATE.prepare('INSERT OR IGNORE INTO orbital_board(slot,value) VALUES(?,?)').bind(postSlot, JSON.stringify(post)));
+    questionUpdates.push(env.STATE.prepare('INSERT INTO orbital_questions(id,slot,value) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_questions.slot').bind(inquiry.question.id, postSlot, JSON.stringify(inquiry.question)));
+
+    incoming = post;
+    currentParams = nextParams; // Mutate environment for the next agent in the loop!
+  }
+
+  const processedAt = new Date().toISOString();
+  const waterfall={status:'awaiting_authorized_feed',source:null,symbol:'MNQ',quoteAsOf:null,price:null,delta:null,orbitalAltitudeKm:null,observation:null};
+  const state={
+    slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt,
+    simulation:lastSim,nextParams:currentParams,turnsCompleted:HANDOFF_TURNS,
+    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,
+    routeTool:lastRouteTool,market:'no live feed',waterfall,tradeExecution:false
+  };
+
+  labUpdates.push(env.STATE.prepare('INSERT INTO orbital_lab(role,slot,value) VALUES(?,?,?) ON CONFLICT(role) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_lab.slot').bind(mode,slot,JSON.stringify({mode,processedAt,simulation:lastSim,feeder:packets})));
+
   await env.STATE.batch([
     env.STATE.prepare('INSERT INTO orbital_state(id,slot,value) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_state.slot').bind(slot,JSON.stringify(state)),
-    env.STATE.prepare('INSERT INTO orbital_lab(role,slot,value) VALUES(?,?,?) ON CONFLICT(role) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_lab.slot').bind(mode,slot,JSON.stringify({mode,processedAt,simulation:sim,feeder:packets})),
-    env.STATE.prepare('INSERT OR IGNORE INTO orbital_board(slot,value) VALUES(?,?)').bind(slot,JSON.stringify(post)),
-    env.STATE.prepare('DELETE FROM orbital_board WHERE slot<=?').bind(slot-96)
+    ...labUpdates,
+    ...handoffPosts,
+    ...questionUpdates,
   ]);
-  // Optional public weekly positioning. It cannot affect the simulation, board or market-feed state.
+
   if(!previous?.waterfall || slot%4===0) {
     try { await env.STATE.prepare(cotSql).run(); await refreshCOT(env); } catch {}
   }
@@ -379,69 +725,80 @@ function page() {
 <style nonce="${nonce}">
 :root{color-scheme:dark;--bg:#0b1019;--panel:#111b29;--stroke:#27394a;--fg:#eaf3ff;--muted:#a6b8cc;--accent:#73efd0}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top right,#142c3e 0,transparent 54%),var(--bg);font:16px/1.55 system-ui,sans-serif;color:var(--fg)}main{width:min(960px,calc(100% - 32px));margin:clamp(22px,6vw,66px) auto 42px}h1,h2,p{margin:0}h1{font-size:clamp(31px,6vw,56px);line-height:1.02;letter-spacing:-.055em;margin:9px 0 15px}h2{font-size:21px;letter-spacing:-.025em}p{color:var(--muted)}.topline,.kicker,.badge{font:700 11px/1.4 ui-monospace,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}.intro{display:grid;gap:14px;margin-bottom:24px}.badge{border:1px solid #3f776c;background:#122624;color:#a3f7d7;justify-self:start;padding:6px 10px;border-radius:999px;letter-spacing:.08em}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.panel{background:rgba(17,27,41,.94);border:1px solid var(--stroke);border-radius:14px;padding:clamp(15px,3vw,23px);min-width:0}.wide{grid-column:1/-1}.heading{margin-bottom:10px}.heading p{font-size:14px;margin-top:3px}form{display:grid;gap:11px;margin:14px 0 0}label{display:grid;gap:3px;color:var(--muted);font-size:13px}.pair{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:8px}input,textarea,select,button{font:inherit;border-radius:8px;border:1px solid #465d73;padding:8px 10px;width:100%;min-width:0;color:var(--fg);background:#0c1420}input:focus-visible,textarea:focus-visible,button:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}textarea{resize:vertical;min-height:70px}button{cursor:pointer;width:auto;justify-self:start;color:#081b19;background:var(--accent);border-color:var(--accent);font-weight:700}button:disabled{cursor:progress;opacity:.65}a{color:var(--accent)}output{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:#d4e6f7;background:#0b131d;border:1px solid #233344;border-radius:8px;padding:10px 12px;margin-top:12px;font-size:14px;min-height:44px}.foot{font-size:13px;margin-top:14px}@media(max-width:690px){.grid{grid-template-columns:minmax(0,1fr)}}
 </style></head><body><main>
-<header class="intro"><div><div class="topline">Cloud console / Research only</div><h1>Orbital Mission Sandbox</h1><p>Run the original C++ models, inspect read-only market replay, and ask Workers AI to explain a simulation.</p></div><div class="badge">Trade execution off · No live market feed</div></header>
+<header class="intro"><div><div class="topline">Cloud console / Research only</div><h1>Orbital Mission Sandbox</h1><p>Four-agent closed-loop handoff testing over the C++ WASM models, read-only market replay, and Workers AI.</p></div><div class="badge">Trade execution off · 4-turn handoff loop active</div></header>
 <div class="grid">
-<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Automatic cloud research</h2><p>One model and its five-packet feeder run every 15 minutes. Four slots cover all four model roles. These are simulations.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output><output id="coverage" aria-live="polite">Checking model coverage…</output></section>
-<section class="panel" aria-labelledby="sim"><div class="heading"><div class="kicker">02 / C++ models</div><h2 id="sim">Run a simulation</h2><p>Each request runs one case with the preserved C++ model.</p></div><form id="simulate"><div class="pair"><label>Model<select name="mode"><option value="orbit">Orbital brain</option><option value="capability">LLM capability</option><option value="materials">Rare-earth scenarios</option><option value="trading">Micro-futures simulation</option></select></label><label>Case<input type="number" name="cycle" min="1" max="12" value="1" required></label></div><label>Starting altitude (km)<input type="number" name="altitude" min="50" max="1800" value="400" step="any" required></label><button>Run simulation</button></form><output id="simResult" aria-live="polite">No simulation run yet.</output></section>
+<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Automatic cloud research</h2><p>Every 15 minutes, all four roles hand off the same case in sequence, mutating gain, altitude, and cotShock to test orbit lock.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output><output id="coverage" aria-live="polite">Checking model coverage…</output></section>
+<section class="panel" aria-labelledby="sim"><div class="heading"><div class="kicker">02 / C++ models</div><h2 id="sim">Run a simulation</h2><p>Each request runs one case with the preserved C++ model.</p></div><form id="simulate"><div class="pair"><label>Model<select name="mode"><option value="orbit">Orbital brain</option><option value="capability">LLM capability</option><option value="materials">Rare-earth scenarios</option><option value="trading">Micro-futures simulation</option></select></label><label>Case<input type="number" name="cycle" min="1" max="12" value="1" required></label></div><div class="pair"><label>Starting altitude (km)<input type="number" name="altitude" min="50" max="1800" value="400" step="any" required></label><label>COT shock (-1 to 1)<input type="number" name="cotShock" min="-1" max="1" value="0" step="0.05"></label></div><button>Run simulation</button></form><output id="simResult" aria-live="polite">No simulation run yet.</output></section>
 <section class="panel" aria-labelledby="ai"><div class="heading"><div class="kicker">03 / Workers AI</div><h2 id="ai">Ask Orbital</h2><p>Uses the latest selected simulation. Does not see your uploaded market file.</p></div><form id="chat"><label>Question<textarea name="question" maxlength="1000" placeholder="What does fuel margin mean in this simulation?" required></textarea></label><button>Ask Orbital</button></form><output id="answer" aria-live="polite">No answer yet.</output></section>
-<section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">MNQ waterfall and replay</h2><output id="waterfall" aria-live="polite">Market waterfall: awaiting an authorized data feed.</output><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://github.com/Javan2297/futures-signal-ledger" rel="noopener noreferrer">Futures Signal Ledger format and source</a></p></section>
+<section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">MNQ waterfall and replay</h2><output id="waterfall" aria-live="polite">Market waterfall: awaiting an authorized data feed.</output><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://github.com/Javan2297/futures-signal-ledger" rel="noopener noreferrer">Futures Signal Ledger format and source</a> · <a href="/api/replay/stress" rel="noopener noreferrer">Run stress tape</a></p></section>
 <section class="panel" aria-labelledby="feed"><div class="heading"><div class="kicker">05 / Terminal relay</div><h2 id="feed">Inspect feeder routing</h2><p>One terminal anchor and four modeled actions, without a local terminal.</p></div><form id="feeder"><label>Terminal line<input name="line" maxlength="200" value="MNQ orderflow pulse" required></label><button>Inspect routing</button></form><output id="packet" aria-live="polite">No input routed yet.</output></section>
-<section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Model handoffs</div><h2 id="board-title">Message board</h2><p>Scheduled simulation notes pass between the four model roles. Some posts include a separately labeled Workers AI note. Latest 16 shown.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
-<section class="panel wide" aria-labelledby="cot-title"><div class="heading"><div class="kicker">07 / Public data</div><h2 id="cot-title">CFTC weekly futures positioning</h2><p>Official reporting dates and aggregate contract counts. No prices, bid/ask depth, trades, or live order flow. This does not feed the simulations or AI.</p></div><output id="cot" aria-live="polite">Checking published positioning…</output><p class="foot"><a href="https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww" rel="noopener noreferrer">CFTC Traders Report, futures only</a></p></section>
-<section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables, collected in the background. These are weekly position reports, not a price/depth feed. Collection does not train either model.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
-<section class="panel wide" aria-labelledby="science-title"><div class="heading"><div class="kicker">09 / Text inventory</div><h2 id="science-title">Science and text training library</h2><p>Source texts and labeled article abstracts. Licenses and authors are kept with each item. The library is collecting text, not training a model.</p></div><output id="science" aria-live="polite">Reading library inventory…</output></section>
+<section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Agent handoffs</div><h2 id="board-title">Message board</h2><p>Each scheduled slot runs a 4-turn live handoff where each role challenges the previous turn and mutates the next run's parameters.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
+<section class="panel wide" aria-labelledby="questions-title"><div class="heading"><div class="kicker">06b / Shared memory</div><h2 id="questions-title">Evolving questions</h2><p>Open questions persist beyond the recent board posts.</p></div><output id="questions" aria-live="polite">Loading open questions…</output></section>
+<section class="panel wide" aria-labelledby="cot-title"><div class="heading"><div class="kicker">07 / Public data</div><h2 id="cot-title">CFTC weekly futures positioning</h2><p>Official reporting dates and aggregate contract counts.</p></div><output id="cot" aria-live="polite">Checking published positioning…</output><p class="foot"><a href="https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww" rel="noopener noreferrer">CFTC Traders Report, futures only</a></p></section>
+<section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables collected in the background.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
+<section class="panel wide" aria-labelledby="science-title"><div class="heading"><div class="kicker">09 / Text inventory</div><h2 id="science-title">Science and text training library</h2><p>Source texts and labeled article abstracts.</p></div><output id="science" aria-live="polite">Reading library inventory…</output></section>
+<section class="panel wide" aria-labelledby="route-tool-title"><div class="heading"><div class="kicker">10 / Model toolbox</div><h2 id="route-tool-title">Supply-route QUBO</h2><p>Classical exact vs. greedy solver under deterministic shock perturbation. Fictional inputs only.</p></div><form id="routeTool"><label>Priority<select name="priority"><option value="cost">Lower cost score</option><option value="time">Faster transit score</option><option value="resilience">Lower disruption risk score</option></select></label><button>Run route comparison</button></form><output id="routeResult" aria-live="polite">Choose a priority to compare the example routes.</output></section>
 </div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
 <script nonce="${nonce}">
-const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400};
-const simText=s=>[s.label+' · simulation',s.locked?'Orbit lock: yes':'Orbit lock: no','Target: '+s.targetKm+' km · Fuel margin: '+s.fuelMargin+'×','Peak lookahead: '+s.peakLookahead+'D',s.eccentricity===null?'':'Eccentricity: '+s.eccentricity].filter(Boolean).join('\\n');
+const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400,cotShock:0};
+const simText=s=>[s.label+' · simulation',s.locked?'Orbit lock: yes':'Orbit lock: no','Target: '+s.targetKm+' km · Fuel margin: '+s.fuelMargin+'×','Peak lookahead: '+s.peakLookahead+'D','Gain: '+s.gain+' · COT shock: '+s.cotShock+' · Shear: '+s.shear+' · Tension: '+s.tension,s.eccentricity===null?'':'Eccentricity: '+s.eccentricity].filter(Boolean).join('\\n');
 async function call(path,data){ const r=await fetch(path,data?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}:undefined);if(!(r.headers.get('content-type')||'').includes('application/json'))throw Error('Your session may have timed out. Reload and sign in again.'); const j=await r.json(); if(!r.ok)throw Error(j.error||'Request failed.');return j; }
 function bind(id,out,work){$(id).onsubmit=async e=>{e.preventDefault();let btn=e.currentTarget.querySelector('button');const f=new FormData(e.currentTarget);btn.disabled=true;$(out).textContent='Working…';try{$(out).textContent=await work(f);}catch(err){$(out).textContent=err.message;}finally{btn.disabled=false;}};}
 call('/api/status').then(x=>{
-  $('status').textContent=x.state?['Last cloud cycle: '+new Date(x.state.processedAt).toLocaleString(),Date.now()-Date.parse(x.state.processedAt)>30*60000?'Background update is overdue.':'',simText(x.state.simulation),x.state.synthesis?'Latest AI research summary: '+x.state.synthesis.text:'AI research summary: '+x.state.aiStatus].filter(Boolean).join('\\n'):'No background cycle recorded yet. A newly deployed schedule can take time to start.';
+  $('status').textContent=x.state?['Last cloud cycle: '+new Date(x.state.processedAt).toLocaleString()+' ('+(x.state.turnsCompleted||1)+' handoff turns)',Date.now()-Date.parse(x.state.processedAt)>30*60000?'Background update is overdue.':'',simText(x.state.simulation),x.state.synthesis?'Latest AI handoff note: '+x.state.synthesis.text:'AI status: '+x.state.aiStatus].filter(Boolean).join('\\n'):'No background cycle recorded yet.';
   const roles={orbit:'Orbital brain',capability:'LLM capability',materials:'Rare earth',trading:'Micro-futures simulation'};
   $('coverage').textContent=Object.entries(roles).map(([mode,label])=>{const r=x.lab.find(r=>r.mode===mode);return label+': '+(r?'case '+r.simulation.case+' at '+new Date(r.processedAt).toLocaleString():'waiting for its first recorded slot');}).join('\\n');
   $('waterfall').textContent='Market waterfall: awaiting an authorized MNQ feed. No live quotes, price change, altitude, or AI market observation.';
 }).catch(e=>{$('status').textContent=e.message;$('coverage').textContent='Could not load model coverage.';});
-call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?'Workers AI research note: '+p.aiNote:''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
+call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.turn?' · turn '+p.turn:'')+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?'Agent handoff note: '+p.aiNote:'',p.routeTool?'QUBO tool (shock '+p.routeTool.shockSeed+'): '+p.routeTool.profile+' · exact '+p.routeTool.pair.join(' + ')+' ('+p.routeTool.score+') vs greedy '+p.routeTool.greedyPair.join(' + ')+' (regret '+p.routeTool.heuristicRegret+')':''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
+call('/api/questions').then(x=>{$('questions').textContent=x.questions.length?x.questions.map(q=>[q.title+' · open',q.topic+' · '+q.revisits+' revisits · last: '+q.lastRole+' at '+new Date(q.revisitedAt).toLocaleString(),'Latest challenge: '+q.latestChallenge,'What changed: '+q.latestReflection].join('\\n')).join('\\n\\n'):'No evolving questions recorded yet.';}).catch(e=>$('questions').textContent=e.message);
 call('/api/cftc').then(x=>{const count=n=>new Intl.NumberFormat().format(n);const data=x.data;
-  $('cot').textContent=data?.rows.length?[...(data.status==='ok'?[]:['Latest refresh failed; showing the last published snapshot.']),...data.rows.map(r=>r.symbol+' · '+r.reportDate+' · Open interest '+count(r.openInterest)+' · Noncommercial longs '+count(r.noncommercialLongs)+' / shorts '+count(r.noncommercialShorts))].join('\\n'):'No published snapshot saved yet. The cloud checks at most once per UTC day.';
+  $('cot').textContent=data?.rows.length?[...(data.status==='ok'?[]:['Latest refresh failed; showing the last published snapshot.']),...data.rows.map(r=>r.symbol+' · '+r.reportDate+' · Open interest '+count(r.openInterest)+' · Noncommercial longs '+count(r.noncommercialLongs)+' / shorts '+count(r.noncommercialShorts))].join('\\n'):'No published snapshot saved yet.';
 }).catch(e=>$('cot').textContent=e.message);
-call('/api/corpus').then(x=>{$('corpus').textContent=x.datasets.map(d=>d.title+' · '+new Intl.NumberFormat().format(d.storedRows)+' rows stored'+(d.oldest?' · '+d.oldest+' to '+d.newest:'')+' · '+(d.complete?'backfill complete':'backfill pending or in progress')+' · public domain, source CFTC').join('\\n');}).catch(e=>$('corpus').textContent=e.message);
-call('/api/science').then(x=>{const fmt=new Intl.NumberFormat();const topics=new Map();for(const d of x.documents){const n=topics.get(d.topic)||[0,0];if(d.stored){n[0]++;n[1]+=d.words;}topics.set(d.topic,n);}const ready=x.documents.filter(d=>d.stored);$('science').textContent=[ready.length+' of '+x.documents.length+' verified sources stored · '+fmt.format(ready.reduce((a,d)=>a+d.words,0))+' approximate words',...Array.from(topics,([topic,n])=>topic+': '+n[0]+' stored · '+fmt.format(n[1])+' approximate words'),...ready.slice(0,7).map(d=>d.title+' · '+d.kind+' · '+d.license)].join('\\n');}).catch(e=>$('science').textContent=e.message);
-bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude'))};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
+call('/api/corpus').then(x=>{$('corpus').textContent=x.datasets.map(d=>d.title+' · '+new Intl.NumberFormat().format(d.storedRows)+' rows stored'+(d.oldest?' · '+d.oldest+' to '+d.newest:'')+' · '+(d.complete?'backfill complete':'backfill pending or in progress')).join('\\n');}).catch(e=>$('corpus').textContent=e.message);
+call('/api/science').then(x=>{const fmt=new Intl.NumberFormat();const topics=new Map();for(const d of x.documents){const n=topics.get(d.topic)||[0,0];if(d.stored){n[0]++;n[1]+=d.words;}topics.set(d.topic,n);}const ready=x.documents.filter(d=>d.stored);$('science').textContent=[ready.length+' of '+x.documents.length+' verified sources stored · '+fmt.format(ready.reduce((a,d)=>a+d.words,0))+' approximate words',...Array.from(topics,([topic,n])=>topic+': '+n[0]+' stored · '+fmt.format(n[1])+' approximate words')].join('\\n');}).catch(e=>$('science').textContent=e.message);
+bind('routeTool','routeResult',async f=>{const r=await call('/api/tools/supply-route-qubo?priority='+encodeURIComponent(f.get('priority')));return ['Selected routes: '+r.selected.pair.join(' + '),'Score: '+r.selected.score+' (margin to runner-up: '+r.marginToRunnerUp+')','Greedy pair: '+r.greedyPair.join(' + ')+' · Regret: '+r.heuristicRegret,'Shock seed: '+r.shockSeed+' · '+r.statesChecked+' selections checked'].join('\\n');});
+bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude')),cotShock:Number(f.get('cotShock')||0)};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
 bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('question'),simulation:selected});return r.answer;});
 bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
 bind('replay','tape',async f=>{const file=f.get('file');if(file.size>110000)throw Error('File is too large. Import up to 400 observations.');const r=await call('/api/replay',{rows:JSON.parse(await file.text())});return r.telemetry.map(t=>[t.symbol+' · imported replay, not live',t.rows+' observations · '+t.asOf,'Last: '+t.lastPrice+' · Change: '+(t.delta??'not enough observations'),t.orbitalAltitudeKm===null?'':'Modeled altitude: '+t.orbitalAltitudeKm+' km','Order-flow ratios: '+t.metrics.buy.execution+' buy / '+t.metrics.sell.execution+' sell'].filter(Boolean).join('\\n')).join('\\n\\n');});
 </script></body></html>`;
   return new Response(html,{headers:{...security,'content-type':'text/html;charset=utf-8','content-security-policy':`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`}});
 }
-export default {scheduled,async fetch(request,env,ctx){
-  try {
-    const url=new URL(request.url),path=url.pathname;
-    if(request.method==='GET'&&path==='/health') return json({ok:true,release:RELEASE,tradeExecution:false});
-    if(!ctx.access) return json({error:'Sign in through Orbital Cloudflare Access.'},403);
-    if(request.method==='GET') {
-      if(path==='/')return page();
-      if(path==='/api/science/document')return json(await scienceDocument(env,url.searchParams.get('id')));
-      if(path==='/api/science')return json({documents:await scienceCatalog(env),modelTraining:false});
-      if(path==='/api/corpus/page')return json(await readCorpusPage(env,url));
-      if(path==='/api/corpus')return json({datasets:await corpusCatalog(env),modelTraining:false,tradeExecution:false});
-      if(path==='/api/cftc')return json({data:await getCOT(env),source:cotSource,kind:'weekly_positioning',hasQuotes:false,hasOrderFlow:false,tradeExecution:false});
-      if(path==='/api/board')return json({posts:await getBoard(env),simulation:true,tradeExecution:false});
-      if(path==='/api/status'){const [state,lab]=await Promise.all([getState(env),getLab(env)]);return json({release:RELEASE,state,lab,market:noMarket,tradeExecution:false});}
+
+export default {
+  scheduled,
+  async fetch(request,env,ctx){
+    try {
+      const url=new URL(request.url),path=url.pathname;
+      if(request.method==='GET'&&path==='/health') return json({ok:true,release:RELEASE,handoffTurns:HANDOFF_TURNS,tradeExecution:false});
+      if(!ctx.access) return json({error:'Sign in through Orbital Cloudflare Access.'},403);
+      if(request.method==='GET') {
+        if(path==='/')return page();
+        if(path==='/api/replay/stress')return json(stressReplayTape());
+        if(path==='/api/science/document')return json(await scienceDocument(env,url.searchParams.get('id')));
+        if(path==='/api/science')return json({documents:await scienceCatalog(env),modelTraining:false});
+        if(path==='/api/corpus/page')return json(await readCorpusPage(env,url));
+        if(path==='/api/corpus')return json({datasets:await corpusCatalog(env),modelTraining:false,tradeExecution:false});
+        if(path==='/api/cftc')return json({data:await getCOT(env),source:cotSource,kind:'weekly_positioning',hasQuotes:false,hasOrderFlow:false,tradeExecution:false});
+        if(path==='/api/tools/supply-route-qubo')return json(routeQubo(url.searchParams.get('priority')??'cost',Number(url.searchParams.get('shock')??0)));
+        if(path==='/api/questions')return json({questions:await getQuestions(env),modelTraining:false,tradeExecution:false});
+        if(path==='/api/board')return json({posts:await getBoard(env),simulation:true,tradeExecution:false});
+        if(path==='/api/status'){const [state,lab]=await Promise.all([getState(env),getLab(env)]);return json({release:RELEASE,state,lab,market:noMarket,tradeExecution:false});}
+        return json({error:'Not found.'},404);
+      }
+      if(request.method!=='POST')return json({error:'Method not allowed.'},405);
+      if(request.headers.get('origin')!==url.origin)return json({error:'Use the Orbital interface on this origin.'},403);
+      if(path==='/api/simulate')return json(simulation(await body(request,2048)));
+      if(path==='/api/feeder') { const b=await body(request,2048); if(typeof b.text!=='string')throw bad(400,'Supply a terminal line.');return json({packets:feeder(b.text),simulation:true}); }
+      if(path==='/api/replay')return json(replay(await body(request,120000)));
+      if(path==='/api/chat') {
+        const b=await body(request,6000), q=b.question;
+        if(typeof q!=='string'||!q.trim()||q.length>1000)throw bad(400,'Ask a question of up to 1,000 characters.');
+        if(b.simulation!==undefined&&(b.simulation===null||typeof b.simulation!=='object'||Array.isArray(b.simulation)))throw bad(400,'Invalid simulation.');
+        return json(await askAI(env,q.trim(),simulation(b.simulation),Boolean(b.redTeam)));
+      }
       return json({error:'Not found.'},404);
-    }
-    if(request.method!=='POST')return json({error:'Method not allowed.'},405);
-    if(request.headers.get('origin')!==url.origin)return json({error:'Use the Orbital interface on this origin.'},403);
-    if(path==='/api/simulate')return json(simulation(await body(request,2048)));
-    if(path==='/api/feeder') { const b=await body(request,2048); if(typeof b.text!=='string')throw bad(400,'Supply a terminal line.');return json({packets:feeder(b.text),simulation:true}); }
-    if(path==='/api/replay')return json(replay(await body(request,120000)));
-    if(path==='/api/chat') {
-      const b=await body(request,6000), q=b.question;
-      if(typeof q!=='string'||!q.trim()||q.length>1000)throw bad(400,'Ask a question of up to 1,000 characters.');
-      if(b.simulation!==undefined&&(b.simulation===null||typeof b.simulation!=='object'||Array.isArray(b.simulation)))throw bad(400,'Invalid simulation.');
-      return json(await askAI(env,q.trim(),simulation(b.simulation)));
-    }
-    return json({error:'Not found.'},404);
-  } catch(e){ return e.status?json({error:e.message},e.status):json({error:'Orbital could not complete that request.'},500); }
-}};
+    } catch(e){ return e.status?json({error:e.message},e.status):json({error:'Orbital could not complete that request.'},500); }
+  }
+};
