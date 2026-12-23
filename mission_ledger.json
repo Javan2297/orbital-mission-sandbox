@@ -1,8 +1,8 @@
 {
-  "updated_at": "2026-12-22 22:45:26",
-  "cycle": 125,
-  "read_only_mnq": 27699,
-  "mnq_delta": 1.5,
-  "orbital_altitude_km": 403.75,
+  "updated_at": "2026-12-22 22:48:09",
+  "cycle": 130,
+  "read_only_mnq": 27697.2,
+  "mnq_delta": -2.5,
+  "orbital_altitude_km": 406.25,
   "llama_synthesis": "> EOF by user"
 }
