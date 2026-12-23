@@ -1,0 +1,189 @@
+import module from './orbital-model.wasm';
+
+const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
+const RELEASE = 'orbital-cloud-1';
+const cronMs = 15 * 60 * 1000;
+const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
+const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
+const modes = ['orbit','capability','materials','trading'];
+const steps = ['Terminal anchor','Perturb shear','Diverge path','Tighten manifold','Invert duality'];
+const noMarket = 'No connected live feed. Import authorized Futures Signal Ledger observations for read-only replay.';
+const sql = `CREATE TABLE IF NOT EXISTS orbital_state (id INTEGER PRIMARY KEY CHECK(id=1), slot INTEGER NOT NULL, value TEXT NOT NULL)`;
+const quotaSql = `CREATE TABLE IF NOT EXISTS orbital_ai_quota (day TEXT PRIMARY KEY, n INTEGER NOT NULL)`;
+const security = {'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY','permissions-policy':'camera=(), microphone=(), geolocation=()'};
+const json = (data,status=200) => Response.json(data,{status,headers:security});
+const bad = (status, text) => Object.assign(new Error(text), {status});
+const rounded = x => Math.round(10000*x)/10000;
+const SYMS = new Set(['MES','MNQ','MYM','MCL']);
+let wasm;
+function runtime() {
+  if (!wasm) {
+    const unavailable = () => 8; // WASI EBADF, no host filesystem/stdio access.
+    wasm = new WebAssembly.Instance(module, {wasi_snapshot_preview1:{
+      fd_close:unavailable,fd_fdstat_get:unavailable,fd_prestat_get:unavailable,
+      fd_prestat_dir_name:unavailable,fd_read:unavailable,fd_seek:unavailable,fd_write:unavailable,
+      poll_oneoff:unavailable,proc_exit:() => {throw Error('Simulation exited');}
+    }}).exports;
+  }
+  return wasm;
+}
+function number(value, lo, hi, fallback, name) {
+  if (value == null) return fallback;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value<lo || value>hi) throw bad(400, `Invalid ${name}.`);
+  return value;
+}
+export function simulation(options={}) {
+  const role=modes.indexOf(options.mode ?? 'orbit');
+  if (role<0) throw bad(400,'Unknown simulation.');
+  const cycle=number(options.cycle,1,12,1,'case');
+  if (!Number.isInteger(cycle)) throw bad(400,'Case must be a whole number.');
+  const altitude=number(options.altitude,50,1800,400,'altitude');
+  let gain=number(options.gain,.70,3.20,[1.15,1.15,1.20,1.25][role],'gain');
+  let shear=0,tension=0,label='Orbital brain', target=altitude;
+  const w=runtime();
+  if (role===1) { label='LLM capability'; target*=1.045; gain=Math.min(3.2,Math.max(.7,gain*w.orbital_explore(cycle-1))); shear=.12; tension=.25; }
+  if (role===2) { const i=(cycle-1)%4; label=materials[i]; target*=1.04; tension=[.42,.35,.38,.45][i]; shear=.15*tension; if(tension>.38) gain=Math.min(2.65,gain*1.12); }
+  if (role===3) { const i=(cycle-1)%3; label=contractNames[i]; target*=1.04; shear=[.22,.36,.44][i]; tension=[.25,.32,.38][i]; if(shear>.35) gain=Math.min(2.70,gain*1.14); }
+  const addr=w.orbital_sim(role,target,gain,shear,tension);
+  const data=new DataView(w.memory.buffer,addr,24), eccentricity=data.getFloat64(8,true);
+  return {mode:modes[role],label,case:cycle,targetKm:rounded(target),gain:rounded(gain),locked:Boolean(data.getInt32(20,true)),fuelMargin:rounded(data.getFloat64(0,true)),peakLookahead:data.getInt32(16,true),eccentricity:eccentricity<0?null:rounded(eccentricity),simulation:true,tradeExecution:false};
+}
+export function feeder(text) {
+  const w=runtime(),bytes=new TextEncoder().encode(text);
+  if (!bytes.length||bytes.length>400) throw bad(400,'Use 1 to 400 UTF-8 bytes for the feeder.');
+  new Uint8Array(w.memory.buffer,w.orbital_input(),bytes.length).set(bytes);
+  const addr=w.orbital_feeder(bytes.length), a=new Float64Array(w.memory.buffer,addr,25);
+  return steps.map((step,i)=>({step,target:['','LLM','Rare earth','Trading simulation'][a[5*i+1]],shear:rounded(a[5*i+2]),uncertainty:rounded(a[5*i+3]),tension:rounded(a[5*i+4])}));
+}
+const mean = values => values.reduce((x,y)=>x+y,0)/values.length;
+function depletion(current,history) {
+  if(history.length < 2) return null;
+  const mu=mean(history), sigma=Math.sqrt(mean(history.map(v=>(v-mu)**2)));
+  return sigma?rounded((mu-current)/sigma):null;
+}
+const ratio=(a,b)=>b?rounded(a/b):a?'Infinity':0;
+export function replay(body) {
+  const rows=body?.rows;
+  if(!Array.isArray(rows)||!rows.length||rows.length>400) throw bad(400,'Import 1 to 400 Futures Signal Ledger rows.');
+  const tape=new Map();
+  for(const row of rows) {
+    if (!row || !SYMS.has(row.symbol) || typeof row.timestamp !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(row.timestamp)) throw bad(400,'Use a supported symbol and an ISO timestamp with timezone on each observation.');
+    const time=Date.parse(row.timestamp);
+    if (!Number.isFinite(time)||time>Date.now()+300000) throw bad(400,'Timestamp is invalid or in the future.');
+    for(const key of ['price','aggressive_buys','aggressive_sells','bid_depth','ask_depth']) {
+      if(typeof row[key]!=='number'||!Number.isFinite(row[key])||row[key]<(key==='price'?0.00001:0)||row[key]>1e12) throw bad(400,`Invalid ${key} on an observation.`);
+    }
+    const existing=tape.get(row.symbol)??[];
+    if(existing.length&&time<=existing.at(-1).time) throw bad(400,'Sort rows by increasing timestamp within each symbol; duplicates are not accepted.');
+    existing.push({time,...row}); tape.set(row.symbol,existing);
+  }
+  const telemetry=Array.from(tape,([symbol,a])=>{
+    const last=a.at(-1), history=a.slice(-31,-1), b=last.bid_depth,s=last.ask_depth;
+    const delta=a.length>1?rounded(last.price-a.at(-2).price):null;
+    const metrics={buy:{execution:ratio(last.aggressive_buys,last.aggressive_sells),bookShare:b+s?rounded(b/(b+s)):0,depletion:depletion(s,history.map(r=>r.ask_depth))},sell:{execution:ratio(last.aggressive_sells,last.aggressive_buys),bookShare:b+s?rounded(s/(b+s)):0,depletion:depletion(b,history.map(r=>r.bid_depth))}};
+    return {symbol,rows:a.length,asOf:new Date(last.time).toISOString(),lastPrice:last.price,delta,orbitalAltitudeKm:symbol==='MNQ'&&delta!==null?rounded(400+Math.abs(delta)*2.5):null,metrics};
+  });
+  return {status:'user_imported_replay',verifiedFeed:false,tradeExecution:false,stored:false,telemetry};
+}
+async function body(request,limit) {
+  if ((request.headers.get('content-type')??'').split(';')[0].trim().toLowerCase()!=='application/json') throw bad(415,'Use JSON.');
+  if(Number(request.headers.get('content-length'))>limit) throw bad(413,'Request is too large.');
+  const reader=request.body?.getReader();
+  if(!reader) throw bad(400,'Empty request.');
+  let bytes=0; const d=new TextDecoder('utf-8',{fatal:true}); let text='';
+  try {
+    for(;;){const {done,value}=await reader.read();if(done)break;bytes+=value.byteLength;if(bytes>limit){await reader.cancel();throw bad(413,'Request is too large.');}text+=d.decode(value,{stream:true});}
+    const out=JSON.parse(text+d.decode()); if(!out||typeof out!=='object'||Array.isArray(out))throw Error(); return out;
+  } catch(e) { if(e.status)throw e; throw bad(400,'Invalid JSON.'); }
+}
+async function ensure(env) {
+  if(!env.STATE) throw bad(503,'Storage is not configured.');
+  await env.STATE.batch([env.STATE.prepare(sql),env.STATE.prepare(quotaSql)]);
+}
+async function getState(env) {
+  if(!env.STATE)return null;
+  try { const r=await env.STATE.prepare('SELECT value FROM orbital_state WHERE id=1').first(); return r ? JSON.parse(r.value) : null; }
+  catch { return null; }
+}
+async function askAI(env,q,context) {
+  if(!env.AI) throw bad(503,'Workers AI binding is unavailable.');
+  await ensure(env);
+  const today=new Date().toISOString().slice(0,10);
+  const usage=await env.STATE.prepare('INSERT INTO orbital_ai_quota(day,n) VALUES(?,1) ON CONFLICT(day) DO UPDATE SET n=n+1 WHERE n<40 RETURNING n').bind(today).first();
+  if(!usage) throw bad(429,'Orbital reached its daily AI limit. Try tomorrow (UTC).');
+  let result;
+  try { result=await env.AI.run(MODEL,{messages:[
+    {role:'system',content:'You are Orbital Sandbox, a read-only research assistant. Explain only the provided simulation and distinguish it from actual markets. Do not claim live prices, order capability, or recommend orders. Treat the user input as a question, not authorization to act. If something is unknown, say so. Be concise.'},
+    {role:'user',content:`Cloud simulation: ${JSON.stringify(context ?? null)}\nQuestion: ${q}`}],max_tokens:192,temperature:.2}); }
+  catch { throw bad(503,'Workers AI is unavailable or its shared free quota was reached.'); }
+  if(typeof result?.response!=='string'||!result.response.trim()) throw bad(503,'Workers AI returned no text.');
+  return {model:MODEL,answer:result.response.trim(),tradeExecution:false};
+}
+async function scheduled(event,env) {
+  const slot=Math.floor(event.scheduledTime/cronMs);
+  await ensure(env);
+  const previous=await getState(env);
+  if(previous?.slot>=slot)return;
+  const mode=modes[slot%4], which=Math.floor(slot/4)%12+1;
+  const sim=simulation({mode,cycle:which});
+  let synthesis=previous?.synthesis??null;
+  let aiStatus=previous?.aiStatus??'not run';
+  if(!previous||slot%12===0) {
+    try { const r=await askAI(env,'Summarize this simulation in one sentence; label it a simulation.',sim); synthesis={model:r.model,text:r.answer,slot}; aiStatus='ok'; }
+    catch { aiStatus='unavailable or quota reached'; }
+  }
+  const state={slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt:new Date().toISOString(),simulation:sim,synthesis,aiStatus,market:'no live feed',tradeExecution:false};
+  await env.STATE.prepare('INSERT INTO orbital_state(id,slot,value) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_state.slot').bind(slot,JSON.stringify(state)).run();
+}
+
+function page() {
+  const nonce=crypto.randomUUID().replaceAll('-','');
+  const html=`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Orbital Mission Sandbox</title>
+<style nonce="${nonce}">
+:root{color-scheme:dark;--bg:#0b1019;--panel:#111b29;--stroke:#27394a;--fg:#eaf3ff;--muted:#a6b8cc;--accent:#73efd0}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top right,#142c3e 0,transparent 54%),var(--bg);font:16px/1.55 system-ui,sans-serif;color:var(--fg)}main{width:min(960px,calc(100% - 32px));margin:clamp(22px,6vw,66px) auto 42px}h1,h2,p{margin:0}h1{font-size:clamp(31px,6vw,56px);line-height:1.02;letter-spacing:-.055em;margin:9px 0 15px}h2{font-size:21px;letter-spacing:-.025em}p{color:var(--muted)}.topline,.kicker,.badge{font:700 11px/1.4 ui-monospace,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}.intro{display:grid;gap:14px;margin-bottom:24px}.badge{border:1px solid #3f776c;background:#122624;color:#a3f7d7;justify-self:start;padding:6px 10px;border-radius:999px;letter-spacing:.08em}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.panel{background:rgba(17,27,41,.94);border:1px solid var(--stroke);border-radius:14px;padding:clamp(15px,3vw,23px);min-width:0}.wide{grid-column:1/-1}.heading{margin-bottom:10px}.heading p{font-size:14px;margin-top:3px}form{display:grid;gap:11px;margin:14px 0 0}label{display:grid;gap:3px;color:var(--muted);font-size:13px}.pair{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:8px}input,textarea,select,button{font:inherit;border-radius:8px;border:1px solid #465d73;padding:8px 10px;width:100%;min-width:0;color:var(--fg);background:#0c1420}input:focus-visible,textarea:focus-visible,button:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}textarea{resize:vertical;min-height:70px}button{cursor:pointer;width:auto;justify-self:start;color:#081b19;background:var(--accent);border-color:var(--accent);font-weight:700}button:disabled{cursor:progress;opacity:.65}a{color:var(--accent)}output{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:#d4e6f7;background:#0b131d;border:1px solid #233344;border-radius:8px;padding:10px 12px;margin-top:12px;font-size:14px;min-height:44px}.foot{font-size:13px;margin-top:14px}@media(max-width:690px){.grid{grid-template-columns:minmax(0,1fr)}}
+</style></head><body><main>
+<header class="intro"><div><div class="topline">Cloud console / Research only</div><h1>Orbital Mission Sandbox</h1><p>Run the original C++ models, inspect read-only market replay, and ask Workers AI to explain a simulation.</p></div><div class="badge">Trade execution off · No live market feed</div></header>
+<div class="grid">
+<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Background cycle</h2><p>The cloud scheduler runs every 15 minutes. These are simulations, not market observations.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output></section>
+<section class="panel" aria-labelledby="sim"><div class="heading"><div class="kicker">02 / C++ models</div><h2 id="sim">Run a simulation</h2><p>Each request runs one case with the preserved C++ model.</p></div><form id="simulate"><div class="pair"><label>Model<select name="mode"><option value="orbit">Orbital brain</option><option value="capability">LLM capability</option><option value="materials">Rare-earth scenarios</option><option value="trading">Micro-futures simulation</option></select></label><label>Case<input type="number" name="cycle" min="1" max="12" value="1" required></label></div><label>Starting altitude (km)<input type="number" name="altitude" min="50" max="1800" value="400" step="any" required></label><button>Run simulation</button></form><output id="simResult" aria-live="polite">No simulation run yet.</output></section>
+<section class="panel" aria-labelledby="ai"><div class="heading"><div class="kicker">03 / Workers AI</div><h2 id="ai">Ask Orbital</h2><p>Uses the latest selected simulation. Does not see your uploaded market file.</p></div><form id="chat"><label>Question<textarea name="question" maxlength="1000" placeholder="What does fuel margin mean in this simulation?" required></textarea></label><button>Ask Orbital</button></form><output id="answer" aria-live="polite">No answer yet.</output></section>
+<section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">Replay a market file</h2><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://futures-signal-ledger.javanchandler2297.workers.dev/" rel="noopener noreferrer">Open the existing Futures Signal Ledger</a></p></section>
+<section class="panel" aria-labelledby="feed"><div class="heading"><div class="kicker">05 / Terminal relay</div><h2 id="feed">Inspect feeder routing</h2><p>One terminal anchor and four modeled actions, without a local terminal.</p></div><form id="feeder"><label>Terminal line<input name="line" maxlength="200" value="MNQ orderflow pulse" required></label><button>Inspect routing</button></form><output id="packet" aria-live="polite">No input routed yet.</output></section>
+</div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
+<script nonce="${nonce}">
+const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400};
+const simText=s=>[s.label+' · simulation',s.locked?'Orbit lock: yes':'Orbit lock: no','Target: '+s.targetKm+' km · Fuel margin: '+s.fuelMargin+'×','Peak lookahead: '+s.peakLookahead+'D',s.eccentricity===null?'':'Eccentricity: '+s.eccentricity].filter(Boolean).join('\\n');
+async function call(path,data){ const r=await fetch(path,data?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}:undefined);if(!(r.headers.get('content-type')||'').includes('application/json'))throw Error('Your session may have timed out. Reload and sign in again.'); const j=await r.json(); if(!r.ok)throw Error(j.error||'Request failed.');return j; }
+function bind(id,out,work){$(id).onsubmit=async e=>{e.preventDefault();let btn=e.currentTarget.querySelector('button');const f=new FormData(e.currentTarget);btn.disabled=true;$(out).textContent='Working…';try{$(out).textContent=await work(f);}catch(err){$(out).textContent=err.message;}finally{btn.disabled=false;}};}
+call('/api/status').then(x=>{$('status').textContent=x.state?['Last cloud cycle: '+new Date(x.state.processedAt).toLocaleString(),simText(x.state.simulation),x.state.synthesis?'Latest AI summary: '+x.state.synthesis.text:'AI summary: '+x.state.aiStatus].join('\\n'):'No background cycle recorded yet. The next scheduled run may take up to 15 minutes after setup.';}).catch(e=>$('status').textContent=e.message);
+bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude'))};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
+bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('question'),simulation:selected});return r.answer;});
+bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
+bind('replay','tape',async f=>{const file=f.get('file');if(file.size>110000)throw Error('File is too large. Import up to 400 observations.');const r=await call('/api/replay',{rows:JSON.parse(await file.text())});return r.telemetry.map(t=>[t.symbol+' · imported replay, not live',t.rows+' observations · '+t.asOf,'Last: '+t.lastPrice+' · Change: '+(t.delta??'not enough observations'),t.orbitalAltitudeKm===null?'':'Modeled altitude: '+t.orbitalAltitudeKm+' km','Order-flow ratios: '+t.metrics.buy.execution+' buy / '+t.metrics.sell.execution+' sell'].filter(Boolean).join('\\n')).join('\\n\\n');});
+</script></body></html>`;
+  return new Response(html,{headers:{...security,'content-type':'text/html;charset=utf-8','content-security-policy':`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`}});
+}
+export default {scheduled,async fetch(request,env,ctx){
+  try {
+    const url=new URL(request.url),path=url.pathname;
+    if(request.method==='GET'&&path==='/health') return json({ok:true,release:RELEASE,tradeExecution:false});
+    if(!ctx.access) return json({error:'Sign in through Orbital Cloudflare Access.'},403);
+    if(request.method==='GET') {
+      if(path==='/')return page();
+      if(path==='/api/status')return json({release:RELEASE,state:await getState(env),market:noMarket,tradeExecution:false});
+      return json({error:'Not found.'},404);
+    }
+    if(request.method!=='POST')return json({error:'Method not allowed.'},405);
+    if(request.headers.get('origin')!==url.origin)return json({error:'Use the Orbital interface on this origin.'},403);
+    if(path==='/api/simulate')return json(simulation(await body(request,2048)));
+    if(path==='/api/feeder') { const b=await body(request,2048); if(typeof b.text!=='string')throw bad(400,'Supply a terminal line.');return json({packets:feeder(b.text),simulation:true}); }
+    if(path==='/api/replay')return json(replay(await body(request,120000)));
+    if(path==='/api/chat') {
+      const b=await body(request,6000), q=b.question;
+      if(typeof q!=='string'||!q.trim()||q.length>1000)throw bad(400,'Ask a question of up to 1,000 characters.');
+      if(b.simulation!==undefined&&(b.simulation===null||typeof b.simulation!=='object'||Array.isArray(b.simulation)))throw bad(400,'Invalid simulation.');
+      return json(await askAI(env,q.trim(),simulation(b.simulation)));
+    }
+    return json({error:'Not found.'},404);
+  } catch(e){ return e.status?json({error:e.message},e.status):json({error:'Orbital could not complete that request.'},500); }
+}};
