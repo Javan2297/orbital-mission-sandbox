@@ -1,14 +1,17 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
-const RELEASE = 'orbital-cloud-3';
+const RELEASE = 'orbital-cloud-5';
 const cronMs = 15 * 60 * 1000;
 const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
 const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
 const modes = ['orbit','capability','materials','trading'];
+const roles = ['Architect','Operator','Physicist','Accelerator'];
+const boardSql = `CREATE TABLE IF NOT EXISTS orbital_board (slot INTEGER PRIMARY KEY, value TEXT NOT NULL)`;
 const steps = ['Terminal anchor','Perturb shear','Diverge path','Tighten manifold','Invert duality'];
 const noMarket = 'No connected live feed. Import authorized Futures Signal Ledger observations for read-only replay.';
 const sql = `CREATE TABLE IF NOT EXISTS orbital_state (id INTEGER PRIMARY KEY CHECK(id=1), slot INTEGER NOT NULL, value TEXT NOT NULL)`;
+const labSql = `CREATE TABLE IF NOT EXISTS orbital_lab (role TEXT PRIMARY KEY, slot INTEGER NOT NULL, value TEXT NOT NULL)`;
 const quotaSql = `CREATE TABLE IF NOT EXISTS orbital_ai_quota (day TEXT PRIMARY KEY, n INTEGER NOT NULL)`;
 const security = {'cache-control':'no-store','x-content-type-options':'nosniff','referrer-policy':'no-referrer','x-frame-options':'DENY','permissions-policy':'camera=(), microphone=(), geolocation=()'};
 const json = (data,status=200) => Response.json(data,{status,headers:security});
@@ -98,12 +101,26 @@ async function body(request,limit) {
 }
 async function ensure(env) {
   if(!env.STATE) throw bad(503,'Storage is not configured.');
-  await env.STATE.batch([env.STATE.prepare(sql),env.STATE.prepare(quotaSql)]);
+  await env.STATE.batch([env.STATE.prepare(sql),env.STATE.prepare(quotaSql),env.STATE.prepare(labSql),env.STATE.prepare(boardSql)]);
 }
 async function getState(env) {
   if(!env.STATE)return null;
   try { const r=await env.STATE.prepare('SELECT value FROM orbital_state WHERE id=1').first(); return r ? JSON.parse(r.value) : null; }
   catch { return null; }
+}
+async function getLab(env) {
+  if(!env.STATE)return [];
+  try {
+    const out=await env.STATE.prepare('SELECT value FROM orbital_lab ORDER BY role').all();
+    return out.results.map(r=>JSON.parse(r.value));
+  } catch { return []; }
+}
+async function getBoard(env,limit=16) {
+  if(!env.STATE)return [];
+  try {
+    const out=await env.STATE.prepare('SELECT value FROM orbital_board ORDER BY slot DESC LIMIT ?').bind(limit).all();
+    return out.results.map(r=>JSON.parse(r.value));
+  } catch { return []; }
 }
 async function askAI(env,q,context) {
   if(!env.AI) throw bad(503,'Workers AI binding is unavailable.');
@@ -124,16 +141,33 @@ async function scheduled(event,env) {
   await ensure(env);
   const previous=await getState(env);
   if(previous?.slot>=slot)return;
+  // The free Worker does one bounded C++ run per slot. Four consecutive slots cover all roles.
   const mode=modes[slot%4], which=Math.floor(slot/4)%12+1;
   const sim=simulation({mode,cycle:which});
+  // Do not invent price, deltas or market calls until a specific feed is licensed and integrated.
+  const waterfall={status:'awaiting_authorized_feed',source:null,symbol:'MNQ',quoteAsOf:null,price:null,delta:null,orbitalAltitudeKm:null,observation:null};
+  const packets=feeder(['Orbital research','LLM superposition sweep','Dy_Tb oxide separation','MNQ simulation exercise'][slot%4]);
+  const [incoming]=await getBoard(env,1);
   let synthesis=previous?.synthesis??null;
   let aiStatus=previous?.aiStatus??'not run';
-  if(!previous||slot%12===0) {
-    try { const r=await askAI(env,'Summarize this simulation in one sentence; label it a simulation.',sim); synthesis={model:r.model,text:r.answer,slot}; aiStatus='ok'; }
-    catch { aiStatus='unavailable or quota reached'; }
+  if(!previous||slot%12===Math.floor(slot/12)%4) {
+    try {
+      const r=await askAI(env,'Write one brief research note for the next model role about the current simulation, optionally responding to the preceding board post. Never present this as market data, actual physics, or an instruction to trade.',{simulation:sim,feeder:packets,market:waterfall.status,previousBoardPost:incoming??null});
+      synthesis={model:r.model,text:r.answer,slot}; aiStatus='ok';
+    } catch { aiStatus='unavailable or quota reached'; }
   }
-  const state={slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt:new Date().toISOString(),simulation:sim,synthesis,aiStatus,market:'no live feed',tradeExecution:false};
-  await env.STATE.prepare('INSERT INTO orbital_state(id,slot,value) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_state.slot').bind(slot,JSON.stringify(state)).run();
+  const processedAt=new Date().toISOString();
+  const state={slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt,simulation:sim,feeder:packets,synthesis,aiStatus,market:'no live feed',waterfall,tradeExecution:false};
+  const roleIndex=slot%4;
+  const post={slot,processedAt,from:roles[roleIndex],to:roles[(roleIndex+1)%4],inReplyTo:incoming?.slot??null,simulation:true,
+    note:`${sim.label}, case ${which}: orbit lock ${sim.locked?'yes':'no'}, peak ${sim.peakLookahead}D, modeled fuel margin ${sim.fuelMargin}x. Duality branch: shear ${packets[4].shear}, uncertainty ${packets[4].uncertainty}, tension ${packets[4].tension}.`,
+    aiNote:synthesis?.slot===slot?synthesis.text:null};
+  await env.STATE.batch([
+    env.STATE.prepare('INSERT INTO orbital_state(id,slot,value) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_state.slot').bind(slot,JSON.stringify(state)),
+    env.STATE.prepare('INSERT INTO orbital_lab(role,slot,value) VALUES(?,?,?) ON CONFLICT(role) DO UPDATE SET slot=excluded.slot,value=excluded.value WHERE excluded.slot>orbital_lab.slot').bind(mode,slot,JSON.stringify({mode,processedAt,simulation:sim,feeder:packets})),
+    env.STATE.prepare('INSERT OR IGNORE INTO orbital_board(slot,value) VALUES(?,?)').bind(slot,JSON.stringify(post)),
+    env.STATE.prepare('DELETE FROM orbital_board WHERE slot<=?').bind(slot-96)
+  ]);
 }
 
 function page() {
@@ -144,18 +178,25 @@ function page() {
 </style></head><body><main>
 <header class="intro"><div><div class="topline">Cloud console / Research only</div><h1>Orbital Mission Sandbox</h1><p>Run the original C++ models, inspect read-only market replay, and ask Workers AI to explain a simulation.</p></div><div class="badge">Trade execution off · No live market feed</div></header>
 <div class="grid">
-<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Background cycle</h2><p>The cloud scheduler runs every 15 minutes. These are simulations, not market observations.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output></section>
+<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Automatic cloud research</h2><p>One model and its five-packet feeder run every 15 minutes. Four slots cover all four model roles. These are simulations.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output><output id="coverage" aria-live="polite">Checking model coverage…</output></section>
 <section class="panel" aria-labelledby="sim"><div class="heading"><div class="kicker">02 / C++ models</div><h2 id="sim">Run a simulation</h2><p>Each request runs one case with the preserved C++ model.</p></div><form id="simulate"><div class="pair"><label>Model<select name="mode"><option value="orbit">Orbital brain</option><option value="capability">LLM capability</option><option value="materials">Rare-earth scenarios</option><option value="trading">Micro-futures simulation</option></select></label><label>Case<input type="number" name="cycle" min="1" max="12" value="1" required></label></div><label>Starting altitude (km)<input type="number" name="altitude" min="50" max="1800" value="400" step="any" required></label><button>Run simulation</button></form><output id="simResult" aria-live="polite">No simulation run yet.</output></section>
 <section class="panel" aria-labelledby="ai"><div class="heading"><div class="kicker">03 / Workers AI</div><h2 id="ai">Ask Orbital</h2><p>Uses the latest selected simulation. Does not see your uploaded market file.</p></div><form id="chat"><label>Question<textarea name="question" maxlength="1000" placeholder="What does fuel margin mean in this simulation?" required></textarea></label><button>Ask Orbital</button></form><output id="answer" aria-live="polite">No answer yet.</output></section>
-<section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">Replay a market file</h2><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://github.com/Javan2297/futures-signal-ledger" rel="noopener noreferrer">Futures Signal Ledger format and source</a></p></section>
+<section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">MNQ waterfall and replay</h2><output id="waterfall" aria-live="polite">Market waterfall: awaiting an authorized data feed.</output><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://github.com/Javan2297/futures-signal-ledger" rel="noopener noreferrer">Futures Signal Ledger format and source</a></p></section>
 <section class="panel" aria-labelledby="feed"><div class="heading"><div class="kicker">05 / Terminal relay</div><h2 id="feed">Inspect feeder routing</h2><p>One terminal anchor and four modeled actions, without a local terminal.</p></div><form id="feeder"><label>Terminal line<input name="line" maxlength="200" value="MNQ orderflow pulse" required></label><button>Inspect routing</button></form><output id="packet" aria-live="polite">No input routed yet.</output></section>
+<section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Model handoffs</div><h2 id="board-title">Message board</h2><p>Scheduled simulation notes pass between the four model roles. Some posts include a separately labeled Workers AI note. Latest 16 shown.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
 </div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
 <script nonce="${nonce}">
 const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400};
 const simText=s=>[s.label+' · simulation',s.locked?'Orbit lock: yes':'Orbit lock: no','Target: '+s.targetKm+' km · Fuel margin: '+s.fuelMargin+'×','Peak lookahead: '+s.peakLookahead+'D',s.eccentricity===null?'':'Eccentricity: '+s.eccentricity].filter(Boolean).join('\\n');
 async function call(path,data){ const r=await fetch(path,data?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)}:undefined);if(!(r.headers.get('content-type')||'').includes('application/json'))throw Error('Your session may have timed out. Reload and sign in again.'); const j=await r.json(); if(!r.ok)throw Error(j.error||'Request failed.');return j; }
 function bind(id,out,work){$(id).onsubmit=async e=>{e.preventDefault();let btn=e.currentTarget.querySelector('button');const f=new FormData(e.currentTarget);btn.disabled=true;$(out).textContent='Working…';try{$(out).textContent=await work(f);}catch(err){$(out).textContent=err.message;}finally{btn.disabled=false;}};}
-call('/api/status').then(x=>{$('status').textContent=x.state?['Last cloud cycle: '+new Date(x.state.processedAt).toLocaleString(),simText(x.state.simulation),x.state.synthesis?'Latest AI summary: '+x.state.synthesis.text:'AI summary: '+x.state.aiStatus].join('\\n'):'No background cycle recorded yet. A newly deployed schedule can take time to start.';}).catch(e=>$('status').textContent=e.message);
+call('/api/status').then(x=>{
+  $('status').textContent=x.state?['Last cloud cycle: '+new Date(x.state.processedAt).toLocaleString(),Date.now()-Date.parse(x.state.processedAt)>30*60000?'Background update is overdue.':'',simText(x.state.simulation),x.state.synthesis?'Latest AI research summary: '+x.state.synthesis.text:'AI research summary: '+x.state.aiStatus].filter(Boolean).join('\\n'):'No background cycle recorded yet. A newly deployed schedule can take time to start.';
+  const roles={orbit:'Orbital brain',capability:'LLM capability',materials:'Rare earth',trading:'Micro-futures simulation'};
+  $('coverage').textContent=Object.entries(roles).map(([mode,label])=>{const r=x.lab.find(r=>r.mode===mode);return label+': '+(r?'case '+r.simulation.case+' at '+new Date(r.processedAt).toLocaleString():'waiting for its first recorded slot');}).join('\\n');
+  $('waterfall').textContent='Market waterfall: awaiting an authorized MNQ feed. No live quotes, price change, altitude, or AI market observation.';
+}).catch(e=>{$('status').textContent=e.message;$('coverage').textContent='Could not load model coverage.';});
+call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?'Workers AI research note: '+p.aiNote:''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
 bind('simulate','simResult',async f=>{const opt={mode:f.get('mode'),cycle:Number(f.get('cycle')),altitude:Number(f.get('altitude'))};const r=await call('/api/simulate',opt);selected=opt;return simText(r);});
 bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('question'),simulation:selected});return r.answer;});
 bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
@@ -170,7 +211,8 @@ export default {scheduled,async fetch(request,env,ctx){
     if(!ctx.access) return json({error:'Sign in through Orbital Cloudflare Access.'},403);
     if(request.method==='GET') {
       if(path==='/')return page();
-      if(path==='/api/status')return json({release:RELEASE,state:await getState(env),market:noMarket,tradeExecution:false});
+      if(path==='/api/board')return json({posts:await getBoard(env),simulation:true,tradeExecution:false});
+      if(path==='/api/status'){const [state,lab]=await Promise.all([getState(env),getLab(env)]);return json({release:RELEASE,state,lab,market:noMarket,tradeExecution:false});}
       return json({error:'Not found.'},404);
     }
     if(request.method!=='POST')return json({error:'Method not allowed.'},405);
