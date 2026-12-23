@@ -1,0 +1,46 @@
+name: Deploy Orbital to Cloudflare
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/orbital-cloud.yml'
+      - 'orbital-worker.mjs'
+      - 'orbital-model.wasm'
+      - 'wrangler.jsonc'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orbital-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Javan2297/orbital-mission-sandbox'
+    runs-on: ubuntu-24.04
+    environment: orbital-production
+    timeout-minutes: 8
+    steps:
+      - name: Check out the reviewed commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Use Node.js 22
+        uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: '22'
+      - name: Verify Worker entry point and WebAssembly
+        run: |
+          node --check orbital-worker.mjs
+          node --input-type=module -e "import fs from 'node:fs'; const m=new WebAssembly.Module(fs.readFileSync('orbital-model.wasm')); for(const n of ['orbital_sim','orbital_explore','orbital_input','orbital_feeder']) if (!WebAssembly.Module.exports(m).some(e=>e.name===n&&e.kind==='function')) process.exit(1);"
+      - name: Deploy only Orbital Mission Sandbox
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 8736d233fd7fba56175f9945e99a77f0
+          CLOUDFLARE_API_TOKEN: ${{ secrets.ORBITAL_CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN"
+          npx --yes wrangler@4.177.0 deploy --config wrangler.jsonc --name orbital-mission-sandbox
