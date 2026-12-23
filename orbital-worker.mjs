@@ -1,7 +1,7 @@
 import module from './orbital-model.wasm';
 
 const MODEL = '@cf/meta/llama-3.1-8b-instruct-fp8-fast';
-const RELEASE = 'orbital-cloud-8';
+const RELEASE = 'orbital-cloud-9';
 const cronMs = 15 * 60 * 1000;
 const contractNames = ['MES_MICRO_SP500','MNQ_MICRO_NASDAQ','MCL_MICRO_CRUDE'];
 const materials = ['Dy_Tb_OXIDE_SEPARATION','MREC_TOLLING_MIDSTREAM','NIOBIUM_SILICON_28','YTTERBIUM_171_HELIUM_3'];
@@ -27,13 +27,13 @@ const tidema='Timon Idema, Introduction to quantum mechanics, TU Delft Open, 202
 const d2lAuthors='Aston Zhang, Zachary C. Lipton, Mu Li, Alexander J. Smola, Dive into Deep Learning';
 const tu=(id,title,topic)=>({id:'tu-'+id,title,topic,author:tidema,source:delft+'content/'+id+'.html',url:delft+'_sources/content/'+id+'.md',license:'CC BY 4.0',rights:by,licenseEvidence:delft,kind:'chapter source'});
 const dl=(id,title)=>({id:'d2l-'+id,title,topic:'Text-model training',author:d2lAuthors,source:'https://github.com/d2l-ai/d2l-en/blob/23d7a5aecceee57d1292c56e90cce307f183bb0a/chapter_natural-language-processing-pretraining/'+id+'.md',url:d2l+id+'.md',license:'CC BY-SA 4.0',rights:bysa,licenseEvidence:'https://github.com/d2l-ai/d2l-en/blob/master/LICENSE',kind:'chapter source'});
-const nasa=(id,title,source,selector)=>({id,topic:'Civilian spaceflight',title,author:'NASA, Basics of Space Flight',source,url:source,selector,license:'U.S. government-authored text, public domain in the United States; NASA attribution',rights:'https://www.usa.gov/government-copyright',licenseEvidence:source,kind:'text extraction; no images or logos'});
+const nasa=(id,title,source,selector)=>({id,topic:'Civilian spaceflight',title,author:'NASA STEM Team',source,url:source,selector,license:'U.S. government-authored text, public domain in the United States; NASA attribution',rights:'https://www.usa.gov/government-copyright',licenseEvidence:source,kind:'text extraction; no images or logos'});
 const springer=(id,title,author,source,selector,kind)=>({id,title,author,source,url:source,selector,topic:'String and M-theory research',license:'CC BY 4.0',rights:by,licenseEvidence:source,kind});
 const scienceSources=[
   dl('bert-pretraining','Pretraining BERT'),
   tu('linearalgebra','Linear algebra','Pure mathematics'),
   tu('introduction','The emergence of quantum mechanics','Quantum theory'),
-  nasa('nasa-orbits','Gravity and mechanics: How orbits work','https://science.nasa.gov/learn/basics-of-space-flight/chapter3-4/','.toc-main-content'),
+  nasa('nasa-orbits','What Is an Orbit?','https://www.nasa.gov/learning-resources/for-kids-and-students/what-is-an-orbit/','.entry-content'),
   springer('string-swampland','Swampland Revisited','Joseph Silk and Michel Cassé, Foundations of Physics, 52, 86 (2022)','https://link.springer.com/article/10.1007/s10701-022-00601-w','#Abs1-section, .c-article-body .main-content','article body and abstract, extracted text'),
   springer('m-duality','Electric-magnetic duality in a class of G₂-compactifications of M-theory','James Halverson, Benjamin Sung and Jiahua Tian, Journal of High Energy Physics (2023)','https://link.springer.com/article/10.1007/jhep04(2023)089','#Abs1-section','abstract only, not full paper'),
   dl('bert','Bidirectional Encoder Representations from Transformers'),
