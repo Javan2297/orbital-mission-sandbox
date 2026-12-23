@@ -3,8 +3,8 @@
 Autonomous C++ Orbital Waterfall Engine (`brain` + `llama.cpp` + read-only `MNQ` telemetry).
 
 ## Live Evolving State
-- **Last Sync:** `2026-12-23 00:05:31`
-- **Cycle:** `270`
-- **Read-Only MNQ:** `27692.2` (`dP=-4`)
-- **Orbital Altitude:** `410 km`
+- **Last Sync:** `2026-12-23 00:08:09`
+- **Cycle:** `275`
+- **Read-Only MNQ:** `27679.5` (`dP=2`)
+- **Orbital Altitude:** `405 km`
 - **Local Llama Synthesis:** > EOF by user
