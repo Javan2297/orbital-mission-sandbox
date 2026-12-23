@@ -7,6 +7,7 @@
   "preview_urls": false,
   "ai": {"binding": "AI"},
   "d1_databases": [{"binding":"STATE","database_name":"orbital-mission-state","database_id":"8ac264b9-5dfd-442d-8b82-32094ec7e5aa"}],
+  "services": [{"binding":"OCEAN","service":"orbital-ocean-companion"}],
   "triggers": {"crons":["*/15 * * * *"]},
   "observability":{"enabled":false}
 }
