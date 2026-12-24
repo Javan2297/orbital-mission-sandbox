@@ -567,11 +567,18 @@ function fallbackMutate(sim, turn) {
 }
 
 const paperParts=8;
-async function readPrivatePaperPart(env,part) {
-  if(part>paperParts)return null;
+const paperPartsPerCycle=2;
+async function readPrivatePaperParts(env,part) {
+  if(part>paperParts)return [];
   try {
-    return await env.STATE.prepare('SELECT heading,section_text,sha256 FROM orbital_private_paper_v3 WHERE part=?').bind(part).first();
-  } catch { return null; }
+    const {results}=await env.STATE.prepare('SELECT part,heading,section_text,sha256 FROM orbital_private_paper_v3 WHERE part BETWEEN ? AND ? ORDER BY part').bind(part,Math.min(paperParts,part+paperPartsPerCycle-1)).all();
+    const consecutive=[];
+    for(const row of results) {
+      if(row.part!==part+consecutive.length)break;
+      consecutive.push(row);
+    }
+    return consecutive;
+  } catch { return []; }
 }
 
 async function scheduled(event,env) {
@@ -581,14 +588,15 @@ async function scheduled(event,env) {
   if(previous?.slot>=slot)return;
 
   const paperPart=previous?.paperReading?.nextPart??1;
-  const section=await readPrivatePaperPart(env,paperPart);
-  const reading=section ? {
-    id:sharedReading.id,title:sharedReading.title,author:sharedReading.author,source:sharedReading.source,
-    section:section.heading,part:paperPart,total:paperParts,text:section.section_text
+  const sections=await readPrivatePaperParts(env,paperPart);
+  const reading=sections.length ? {
+    id:sharedReading.id,title:sharedReading.title,author:sharedReading.author,source:sharedReading.source,total:paperParts,
+    sections:sections.map(s=>({part:s.part,section:s.heading,text:s.section_text}))
   } : sharedReading;
-  const paperReading=section ? {part:paperPart,heading:section.heading,sha256:section.sha256,nextPart:paperPart+1}
-    : {part:null,nextPart:paperPart};
-
+  const paperReading={
+    part:sections[0]?.part??null,nextPart:paperPart+sections.length,
+    sections:sections.map(s=>({part:s.part,heading:s.heading,sha256:s.sha256}))
+  };
 
   const mode=modes[slot%4], which=Math.floor(slot/4)%12+1;
   // Pull latest COT positioning ratio as the starting shock for this cron slot
