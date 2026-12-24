@@ -566,11 +566,29 @@ function fallbackMutate(sim, turn) {
   return { gain: nextGain, altitude: nextAltitude, cotShock: nextCotShock };
 }
 
+const paperParts=8;
+async function readPrivatePaperPart(env,part) {
+  if(part>paperParts)return null;
+  try {
+    return await env.STATE.prepare('SELECT heading,section_text,sha256 FROM orbital_private_paper_v3 WHERE part=?').bind(part).first();
+  } catch { return null; }
+}
+
 async function scheduled(event,env) {
   const slot=Math.floor(event.scheduledTime/cronMs);
   await ensure(env);
   const previous=await getState(env);
   if(previous?.slot>=slot)return;
+
+  const paperPart=previous?.paperReading?.nextPart??1;
+  const section=await readPrivatePaperPart(env,paperPart);
+  const reading=section ? {
+    id:sharedReading.id,title:sharedReading.title,author:sharedReading.author,source:sharedReading.source,
+    section:section.heading,part:paperPart,total:paperParts,text:section.section_text
+  } : sharedReading;
+  const paperReading=section ? {part:paperPart,heading:section.heading,sha256:section.sha256,nextPart:paperPart+1}
+    : {part:null,nextPart:paperPart};
+
 
   const mode=modes[slot%4], which=Math.floor(slot/4)%12+1;
   // Pull latest COT positioning ratio as the starting shock for this cron slot
@@ -624,7 +642,7 @@ async function scheduled(event,env) {
           simulation: sim,
           role: fromRole,
           handoffTo: toRole,
-          sharedReading,
+          sharedReading:reading,
           previousTurn: incoming?.inquiry?.selection === 'Workers AI handoff' && typeof incoming.aiNote === 'string' ? {
             from: incoming.from,
             slot: incoming.slot,
@@ -682,7 +700,7 @@ async function scheduled(event,env) {
   const state={
     slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt,
     simulation:lastSim,nextParams:currentParams,turnsCompleted:HANDOFF_TURNS,
-    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,aiDiagnostic,
+    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,aiDiagnostic,paperReading,
     routeTool:lastRouteTool,market:'no live feed',waterfall,tradeExecution:false
   };
 
