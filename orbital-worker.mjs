@@ -491,23 +491,45 @@ function clamp(v, lo, hi, fallback) {
   return (typeof v === 'number' && Number.isFinite(v)) ? Math.min(hi, Math.max(lo, v)) : fallback;
 }
 
-// Parse JSON from the agent, stripping optional markdown fences
-function parseHandoffPlan(text, currentParams) {
-  try {
-    const cleaned = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-    const p = JSON.parse(cleaned);
-    if (!p || !Object.hasOwn(inquiryQuestions, p.topic) || typeof p.note !== 'string' || !p.note.trim()) return null;
-    const priority = (p.topic === 'routes' && Object.hasOwn(routeProfiles, p.priority)) ? p.priority : null;
-    const nextGain = clamp(p.nextGain, 0.70, 3.20, currentParams.gain);
-    const nextAltitude = clamp(p.nextAltitude, 50, 1800, currentParams.altitude);
-    const nextCotShock = clamp(p.nextCotShock, -1, 1, currentParams.cotShock);
-    return {
-      topic: p.topic,
-      priority,
-      note: p.note.trim().slice(0, 650),
-      nextParams: { gain: rounded(nextGain), altitude: rounded(nextAltitude), cotShock: rounded(nextCotShock) }
-    };
-  } catch { return null; }
+// Accept exactly one complete JSON object; surrounding prose is never published.
+function parseHandoffPlan(text,currentParams) {
+  let value,format='native_json';
+  const cleaned=text.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+  if(cleaned!==text.trim())format='fenced_json';
+  try { value=JSON.parse(cleaned); }
+  catch {
+    const start=cleaned.indexOf('{');
+    if(start<0)return {reason:'no_json_object'};
+    if(/[\[\]}]/.test(cleaned.slice(0,start)))return {reason:'ambiguous_json_wrapper'};
+    let depth=0,inString=false,escape=false,stop=-1;
+    for(let i=start;i<cleaned.length;i++) {
+      const c=cleaned[i];
+      if(inString) {
+        if(escape)escape=false;
+        else if(c==='\\')escape=true;
+        else if(c==='"')inString=false;
+      } else if(c==='"')inString=true;
+      else if(c==='{')depth++;
+      else if(c==='}'&&--depth===0){stop=i+1;break;}
+    }
+    if(stop<0)return {reason:'incomplete_json_object'};
+    if(/[{}\[\]]/.test(cleaned.slice(stop)))return {reason:'ambiguous_json_wrapper'};
+    try { value=JSON.parse(cleaned.slice(start,stop));format='wrapped_json'; }
+    catch { return {reason:'malformed_json_object'}; }
+  }
+  if(!value||typeof value!=='object'||Array.isArray(value))return {reason:'not_an_object'};
+  if(typeof value.topic!=='string'||!value.topic.trim())return {reason:'missing_topic_field'};
+  if(typeof value.note!=='string'||!value.note.trim())return {reason:'missing_note_field'};
+  const topic=Object.hasOwn(inquiryQuestions,value.topic)?value.topic:'models';
+  const priority=topic==='routes'&&Object.hasOwn(routeProfiles,value.priority)?value.priority:null;
+  return {format,plan:{
+    topic,priority,note:value.note.trim().slice(0,650),
+    nextParams:{
+      gain:rounded(clamp(value.nextGain,0.70,3.20,currentParams.gain)),
+      altitude:rounded(clamp(value.nextAltitude,50,1800,currentParams.altitude)),
+      cotShock:rounded(clamp(value.nextCotShock,-1,1,currentParams.cotShock))
+    }
+  }};
 }
 
 function aiFailureNumbers(error) {
@@ -554,7 +576,7 @@ async function askAI(env,q,context,redTeam=false) {
     } : 'empty response';
     throw Object.assign(bad(503,'Workers AI returned no text.'),{aiDiagnostic:aiFailureNumbers(result)??shape});
   }
-  return {model:MODEL,answer,tradeExecution:false};
+  return {model:MODEL,answer,tradeExecution:false,...(redTeam?{outputLimit:result?.choices?.[0]?.finish_reason==='length'}:{})};
 }
 
 // Deterministic fallback mutation when AI is unavailable or returns invalid JSON
@@ -622,7 +644,8 @@ async function scheduled(event,env) {
   const questionUpdates = [];
   let lastSim = null, lastSynthesis = previous?.synthesis ?? null, lastAiStatus = 'ok', lastRouteTool = null;
 
-  let aiDiagnostic=null;
+  let aiDiagnostic=null, testedNext=null;
+  const handoffValidation=[];
 
   // Run a 4-turn live handoff loop inside this single scheduled tick
   for (let turn = 0; turn < HANDOFF_TURNS; turn++) {
@@ -632,7 +655,7 @@ async function scheduled(event,env) {
     const processedAt = new Date().toISOString();
     const postSlot = slot * 10 + turn; // Unique monotonically increasing key inside orbital_board
 
-    const sim = simulation({
+    const sim = testedNext ?? simulation({
       mode,
       cycle: which,
       gain: currentParams.gain,
@@ -659,7 +682,9 @@ async function scheduled(event,env) {
         },
         true
       );
-      plan = parseHandoffPlan(r.answer, currentParams);
+      const parsed=parseHandoffPlan(r.answer,currentParams);
+      plan=parsed.plan??null;
+      handoffValidation.push({turn:turn+1,outcome:plan?parsed.format:parsed.reason,outputLimit:r.outputLimit===true});
       if (plan) {
         lastSynthesis = { model: r.model, text: plan.note, slot: postSlot };
         lastAiStatus = 'ok';
@@ -667,11 +692,19 @@ async function scheduled(event,env) {
         lastAiStatus = 'invalid JSON from agent; deterministic fallback mutation';
       }
     } catch (error) {
+      handoffValidation.push({turn:turn+1,outcome:'no_model_text',outputLimit:false});
       aiDiagnostic=error?.aiDiagnostic??aiDiagnostic;
       lastAiStatus = 'AI unavailable or quota reached; deterministic fallback mutation';
     }
 
     const nextParams = plan ? plan.nextParams : fallbackMutate(sim, turn);
+    testedNext=simulation({mode,cycle:which,...nextParams});
+    const measured=s=>({locked:s.locked,peakLookahead:s.peakLookahead,fuelMargin:s.fuelMargin});
+    const executedTest={
+      tool:'C++/WASM sandbox simulation',case:which,
+      source:plan?'Workers AI proposal':'deterministic fallback',
+      before:measured(sim),after:measured(testedNext)
+    };
     const id = plan?.topic ?? 'models';
     const priority = id === 'routes' ? (plan?.priority ?? Object.keys(routeProfiles)[(slot + turn) % 3]) : null;
     const result=priority ? await routeQubo(env,priority,postSlot).catch(()=>null) : null;
@@ -689,6 +722,7 @@ async function scheduled(event,env) {
       inReplyTo: incoming?.slot ?? null,
       simulation: true,
       routeTool,
+      executedTest,
       testedParams: currentParams,
       proposedNextParams: nextParams,
       inquiry: { ...inquiry.lens, selection: plan ? 'Workers AI handoff' : 'fallback mutation' },
@@ -708,7 +742,7 @@ async function scheduled(event,env) {
   const state={
     slot,scheduledAt:new Date(event.scheduledTime).toISOString(),processedAt,
     simulation:lastSim,nextParams:currentParams,turnsCompleted:HANDOFF_TURNS,
-    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,aiDiagnostic,paperReading,
+    feeder:packets,synthesis:lastSynthesis,aiStatus:lastAiStatus,aiDiagnostic,handoffValidation,paperReading,
     routeTool:lastRouteTool,market:'no live feed',waterfall,tradeExecution:false
   };
 
@@ -759,7 +793,7 @@ call('/api/status').then(x=>{
   $('coverage').textContent=Object.entries(roles).map(([mode,label])=>{const r=x.lab.find(r=>r.mode===mode);return label+': '+(r?'case '+r.simulation.case+' at '+new Date(r.processedAt).toLocaleString():'waiting for its first recorded slot');}).join('\\n');
   $('waterfall').textContent='Market waterfall: awaiting an authorized MNQ feed. No live quotes, price change, altitude, or AI market observation.';
 }).catch(e=>{$('status').textContent=e.message;$('coverage').textContent='Could not load model coverage.';});
-call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.turn?' · turn '+p.turn:'')+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?'Agent handoff note: '+p.aiNote:'',p.routeTool?'QUBO tool (shock '+p.routeTool.shockSeed+'): '+p.routeTool.profile+' · exact '+p.routeTool.pair.join(' + ')+' ('+p.routeTool.score+') vs greedy '+p.routeTool.greedyPair.join(' + ')+' (regret '+p.routeTool.heuristicRegret+')':''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
+call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.turn?' · turn '+p.turn:'')+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?(p.inquiry?.selection==='Workers AI handoff'?'Model reasoning: ':'Deterministic fallback: ')+p.aiNote:'',p.executedTest?'Executed '+p.executedTest.tool+' ('+p.executedTest.source+'): lock '+(p.executedTest.before.locked?'on':'off')+' → '+(p.executedTest.after.locked?'on':'off')+', peak '+p.executedTest.before.peakLookahead+'D → '+p.executedTest.after.peakLookahead+'D, fuel margin '+p.executedTest.before.fuelMargin+'× → '+p.executedTest.after.fuelMargin+'×.':'',p.routeTool?'QUBO tool (shock '+p.routeTool.shockSeed+'): '+p.routeTool.profile+' · exact '+p.routeTool.pair.join(' + ')+' ('+p.routeTool.score+') vs greedy '+p.routeTool.greedyPair.join(' + ')+' (regret '+p.routeTool.heuristicRegret+')':''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
 call('/api/questions').then(x=>{$('questions').textContent=x.questions.length?x.questions.map(q=>[q.title+' · open',q.topic+' · '+q.revisits+' revisits · last: '+q.lastRole+' at '+new Date(q.revisitedAt).toLocaleString(),'Latest challenge: '+q.latestChallenge,'What changed: '+q.latestReflection].join('\\n')).join('\\n\\n'):'No evolving questions recorded yet.';}).catch(e=>$('questions').textContent=e.message);
 call('/api/cftc').then(x=>{const count=n=>new Intl.NumberFormat().format(n);const data=x.data;
   $('cot').textContent=data?.rows.length?[...(data.status==='ok'?[]:['Latest refresh failed; showing the last published snapshot.']),...data.rows.map(r=>r.symbol+' · '+r.reportDate+' · Open interest '+count(r.openInterest)+' · Noncommercial longs '+count(r.noncommercialLongs)+' / shorts '+count(r.noncommercialShorts))].join('\\n'):'No published snapshot saved yet.';
