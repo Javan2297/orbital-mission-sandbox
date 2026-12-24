@@ -846,7 +846,8 @@ export default {
       if(path==='/api/simulate')return json(simulation(await body(request,2048)));
       if(path==='/api/feeder') { const b=await body(request,2048); if(typeof b.text!=='string')throw bad(400,'Supply a terminal line.');return json({packets:feeder(b.text),simulation:true}); }
       if(path==='/api/replay')return json(replay(await body(request,120000)));
-      if(path==='/api/upload'){const b=await body(request,250000);await env.STATE.prepare('INSERT INTO waterfall_queue(domain,mode,content,source_name) VALUES(?,?,?,?)').bind(b.domain||'LLM','DATA_ANCHOR',String(b.text||'').slice(0,50000),b.name||'note').run();return json({ok:true});}
+           if(path==='/api/upload'){const b=await body(request,5000000);await env.STATE.prepare('INSERT INTO waterfall_queue(domain,mode,content,source_name) VALUES(?,?,?,?)').bind(b.domain||'LLM','DATA_ANCHOR',String(b.text||'').slice(0,500000),b.name||'note').run();return json({ok:true});}
+
 
       if(path==='/api/chat') {
         const b=await body(request,6000), q=b.question;
