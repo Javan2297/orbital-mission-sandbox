@@ -542,14 +542,19 @@ async function askAI(env,q,context,redTeam=false) {
       temperature:redTeam?0.65:0.2
     });
   } catch (error) { throw Object.assign(bad(503,'Workers AI is unavailable or its shared free quota was reached.'),{aiDiagnostic:aiFailureNumbers(error)}); }
-  if(typeof result?.response!=='string'||!result.response.trim()) {
+  let answer=typeof result?.response==='string'?result.response.trim():'';
+  if(!answer&&redTeam&&result?.object==='chat.completion'&&Array.isArray(result.choices)) {
+    const m=result.choices[0]?.message;
+    if(m?.role==='assistant'&&typeof m.content==='string') answer=m.content.trim();
+  }
+  if(!answer) {
     const shape = redTeam ? {
       response: !Object.hasOwn(result ?? {},'response') ? 'missing' : typeof result.response!=='string' ? 'non-string' : 'blank',
       toolCallsPresent: Object.hasOwn(result ?? {},'tool_calls')
     } : 'empty response';
     throw Object.assign(bad(503,'Workers AI returned no text.'),{aiDiagnostic:aiFailureNumbers(result)??shape});
   }
-  return {model:MODEL,answer:result.response.trim(),tradeExecution:false};
+  return {model:MODEL,answer,tradeExecution:false};
 }
 
 // Deterministic fallback mutation when AI is unavailable or returns invalid JSON
