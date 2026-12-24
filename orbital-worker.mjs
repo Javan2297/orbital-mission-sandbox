@@ -788,6 +788,7 @@ function page() {
 <section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables collected in the background.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
 <section class="panel wide" aria-labelledby="science-title"><div class="heading"><div class="kicker">09 / Text inventory</div><h2 id="science-title">Science and text training library</h2><p>Source texts and labeled article abstracts.</p></div><output id="science" aria-live="polite">Reading library inventory…</output></section>
 <section class="panel wide" aria-labelledby="route-tool-title"><div class="heading"><div class="kicker">10 / Model toolbox</div><h2 id="route-tool-title">Supply-route QUBO</h2><p>Official D-Wave Ocean SDK (dimod). Classical ExactSolver vs. greedy baseline under deterministic shock perturbation. Fictional inputs only. No quantum hardware or Leap.</p></div><form id="routeTool"><label>Priority<select name="priority"><option value="cost">Lower cost score</option><option value="time">Faster transit score</option><option value="resilience">Lower disruption risk score</option></select></label><button>Run route comparison</button></form><output id="routeResult" aria-live="polite">Choose a priority to compare the example routes.</output></section>
+<section class="panel wide"><div class="heading"><div class="kicker">11 / Document Upload</div><h2>Upload Papers to Feeder</h2><p>Drop a file or paste notes. Saved directly to your D1 waterfall queue.</p></div><form id="docUp"><div class="pair"><label>Topic<select name="domain"><option value="LLM">LLM</option><option value="RARE_EARTH">Rare Earth</option><option value="TRADING">Trading</option></select></label><label>File (.txt, .md, .json)<input id="docF" type="file"></label></div><label>Or Paste Text<textarea name="txt" placeholder="Paste paper or notes here..."></textarea></label><button>Upload to Waterfall</button></form><output id="docOut">Ready.</output></section>
 </div><p class="foot">Research only. No broker connections, order placement, or account actions.</p></main>
 <script nonce="${nonce}">
 const $=id=>document.getElementById(id);let selected={mode:'orbit',cycle:1,altitude:400,cotShock:0};
@@ -813,11 +814,13 @@ bind('chat','answer',async f=>{const r=await call('/api/chat',{question:f.get('q
 bind('feeder','packet',async f=>{const r=await call('/api/feeder',{text:f.get('line')});return r.packets.map(p=>p.step+' → '+p.target+' ('+[p.shear,p.uncertainty,p.tension].join(' / ')+')').join('\\n');});
 $('replayFile').addEventListener('change',()=>{const file=$('replayFile').files[0];$('tape').textContent=file?'Selected: '+file.name+'. Tap Analyze replay.':'No replay file selected.';});
 bind('replay','tape',async ()=>{const file=$('replayFile').files[0];if(!file)throw Error('Choose a replay JSON file before running analysis.');if(file.size>110000)throw Error('File is too large. Import up to 400 observations.');let parsed;try{parsed=JSON.parse(await (typeof file.text==='function'?file.text():new Response(file).text()));}catch{throw Error('This file is not valid JSON. Choose your market_data.json replay file.');}const rows=Array.isArray(parsed)?parsed:parsed?.rows;if(!Array.isArray(rows))throw Error('Use a JSON array of observations, or a JSON object with a rows array.');const r=await call('/api/replay',{rows});return r.telemetry.map(t=>[t.symbol+' · imported replay, not live',t.rows+' observations · '+t.asOf,'Last: '+t.lastPrice+' · Change: '+(t.delta??'not enough observations'),t.orbitalAltitudeKm===null?'':'Modeled altitude: '+t.orbitalAltitudeKm+' km','Order-flow ratios: '+t.metrics.buy.execution+' buy / '+t.metrics.sell.execution+' sell'].filter(Boolean).join('\\n')).join('\\n\\n');});
+bind('docUp','docOut',async f=>{const file=$('docF').files[0];const text=file?await file.text():String(f.get('txt')||'');if(!text.trim())throw Error('Add a file or text first.');await call('/api/upload',{domain:f.get('domain'),name:file?file.name:'note',text});$('docUp').reset();return 'Saved to waterfall_queue.';});
 </script></body></html>`;
   return new Response(html,{headers:{...security,'content-type':'text/html;charset=utf-8','content-security-policy':`default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`}});
 }
 
 export default {
+
   scheduled,
   async fetch(request,env,ctx){
     try {
@@ -843,6 +846,8 @@ export default {
       if(path==='/api/simulate')return json(simulation(await body(request,2048)));
       if(path==='/api/feeder') { const b=await body(request,2048); if(typeof b.text!=='string')throw bad(400,'Supply a terminal line.');return json({packets:feeder(b.text),simulation:true}); }
       if(path==='/api/replay')return json(replay(await body(request,120000)));
+      if(path==='/api/upload'){const b=await body(request,250000);await env.STATE.prepare('INSERT INTO waterfall_queue(domain,mode,content,source_name) VALUES(?,?,?,?)').bind(b.domain||'LLM','DATA_ANCHOR',String(b.text||'').slice(0,50000),b.name||'note').run();return json({ok:true});}
+
       if(path==='/api/chat') {
         const b=await body(request,6000), q=b.question;
         if(typeof q!=='string'||!q.trim()||q.length>1000)throw bad(400,'Ask a question of up to 1,000 characters.');
