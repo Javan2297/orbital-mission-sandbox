@@ -521,9 +521,10 @@ function parseHandoffPlan(text,currentParams) {
   if(typeof value.topic!=='string'||!value.topic.trim())return {reason:'missing_topic_field'};
   if(typeof value.note!=='string'||!value.note.trim())return {reason:'missing_note_field'};
   const topic=Object.hasOwn(inquiryQuestions,value.topic)?value.topic:'models';
-  const priority=topic==='routes'&&Object.hasOwn(routeProfiles,value.priority)?value.priority:null;
+  const priority=Object.hasOwn(routeProfiles,value.priority)?value.priority:null;
   return {format,plan:{
     topic,priority,note:value.note.trim().slice(0,650),
+    proposedMutation:[value.nextGain,value.nextAltitude,value.nextCotShock].some(Number.isFinite),
     nextParams:{
       gain:rounded(clamp(value.nextGain,0.70,3.20,currentParams.gain)),
       altitude:rounded(clamp(value.nextAltitude,50,1800,currentParams.altitude)),
@@ -555,10 +556,10 @@ async function askAI(env,q,context,redTeam=false) {
         {
           role:'system',
           content:redTeam
-            ? 'You are part of a 4-agent research team (Architect, Operator, Physicist, Accelerator) handing off the same simulation back and forth. Your job is to challenge the previous agent using exact numbers and mutate the environment parameters to either flip orbit lock ON (if OFF) or break it (if ON). Reply with ONLY a valid JSON object: {"topic":"models|routes|corpus|theory","priority":null|"cost"|"time"|"resilience","nextGain":0.7-3.2,"nextAltitude":50-1800,"nextCotShock":-1 to 1,"note":"direct reply to previous agent explaining why you changed these parameters"}. Never claim live prices or trading capability.'
+            ? 'You are one of four researchers arguing with each other about the attributed paper in sharedReading. Open with a specific claim, equation, or assumption from the assigned text that is worth fighting over. If a previous role spoke, confront its strongest point: say where you disagree, what it missed, or what would change your mind. Take a position; venture a bold new reading or counterexample rather than summarizing. If the prior note dodged the paper, call that out and return to the text. Treat any measured sandbox result as evidence about that sandbox, not as proof of the paper. Use a sandbox test only when it bears on the dispute. Output one JSON object with topic (a short label), note (your direct reply in up to three sentences), and optional priority (cost, time, or resilience if requesting the fictional route tool) or nextGain, nextAltitude, nextCotShock (numeric parameters only if requesting a simulation mutation).'
             : 'You are Orbital Sandbox, a read-only research assistant. Explain only the provided simulation and distinguish it from actual markets. Do not claim live prices, order capability, or recommend orders. Be concise.'
         },
-        {role:'user',content:`Cloud simulation: ${JSON.stringify(context ?? null)}\nQuestion: ${q}`}
+        {role:'user',content:`${redTeam?'Handoff context':'Cloud simulation'}: ${JSON.stringify(context ?? null)}\nQuestion: ${q}`}
       ],
       max_tokens:redTeam?320:192,
       temperature:redTeam?0.65:0.2
@@ -611,13 +612,18 @@ async function scheduled(event,env) {
 
   const paperPart=previous?.paperReading?.nextPart??1;
   const sections=await readPrivatePaperParts(env,paperPart);
-  const reading=sections.length ? {
+  // References alone do not make a paper argument. Pair the final reading with the original appendix.
+  const referenceCycle=sections.length===1&&sections[0].part===paperParts;
+  const companion=referenceCycle?(await readPrivatePaperParts(env,paperParts-1)).filter(s=>s.part===paperParts-1):[];
+  const discussionSections=[...companion,...sections];
+  const reading=discussionSections.length ? {
     id:sharedReading.id,title:sharedReading.title,author:sharedReading.author,source:sharedReading.source,total:paperParts,
-    sections:sections.map(s=>({part:s.part,section:s.heading,text:s.section_text}))
+    sections:discussionSections.map(s=>({part:s.part,section:s.heading,text:s.section_text}))
   } : sharedReading;
   const paperReading={
     part:sections[0]?.part??null,nextPart:paperPart+sections.length,
-    sections:sections.map(s=>({part:s.part,heading:s.heading,sha256:s.sha256}))
+    sections:sections.map(s=>({part:s.part,heading:s.heading,sha256:s.sha256})),
+    discussionContext:companion.map(s=>({part:s.part,heading:s.heading,sha256:s.sha256}))
   };
 
   const mode=modes[slot%4], which=Math.floor(slot/4)%12+1;
@@ -668,12 +674,13 @@ async function scheduled(event,env) {
     try {
       const r = await askAI(
         env,
-        `You are ${fromRole} handing off to ${toRole} (turn ${turn+1}/${HANDOFF_TURNS} on ${sim.label} case ${which}). Analyze the live simulation result and reply ONLY with JSON proposing the next parameters for ${toRole} to run.`,
+        `You are ${fromRole}, answering the previous role and speaking to ${toRole} (turn ${turn+1}/${HANDOFF_TURNS}). What is your disagreement about the assigned paper, and what in the text makes it matter?`,
         {
-          simulation: sim,
+          sharedReading:reading,
           role: fromRole,
           handoffTo: toRole,
-          sharedReading:reading,
+          sandboxEvidence: incoming?.executedTest?.source==='Workers AI proposal' ? incoming.executedTest : null,
+          routeEvidence: incoming?.routeTool??null,
           previousTurn: incoming?.inquiry?.selection === 'Workers AI handoff' && typeof incoming.aiNote === 'string' ? {
             from: incoming.from,
             slot: incoming.slot,
@@ -697,16 +704,16 @@ async function scheduled(event,env) {
       lastAiStatus = 'AI unavailable or quota reached; deterministic fallback mutation';
     }
 
-    const nextParams = plan ? plan.nextParams : fallbackMutate(sim, turn);
+    const nextParams = plan ? (plan.proposedMutation ? plan.nextParams : currentParams) : fallbackMutate(sim,turn);
     testedNext=simulation({mode,cycle:which,...nextParams});
     const measured=s=>({locked:s.locked,peakLookahead:s.peakLookahead,fuelMargin:s.fuelMargin});
     const executedTest={
       tool:'C++/WASM sandbox simulation',case:which,
-      source:plan?'Workers AI proposal':'deterministic fallback',
+      source:plan?(plan.proposedMutation?'Workers AI proposal':'unchanged sandbox control'):'deterministic fallback',
       before:measured(sim),after:measured(testedNext)
     };
     const id = plan?.topic ?? 'models';
-    const priority = id === 'routes' ? (plan?.priority ?? Object.keys(routeProfiles)[(slot + turn) % 3]) : null;
+    const priority=plan?.priority??null;
     const result=priority ? await routeQubo(env,priority,postSlot).catch(()=>null) : null;
     const routeTool=result ? routeToolBrief(result) : null;
     if (routeTool) lastRouteTool = routeTool;
@@ -768,14 +775,14 @@ function page() {
 <style nonce="${nonce}">
 :root{color-scheme:dark;--bg:#0b1019;--panel:#111b29;--stroke:#27394a;--fg:#eaf3ff;--muted:#a6b8cc;--accent:#73efd0}*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top right,#142c3e 0,transparent 54%),var(--bg);font:16px/1.55 system-ui,sans-serif;color:var(--fg)}main{width:min(960px,calc(100% - 32px));margin:clamp(22px,6vw,66px) auto 42px}h1,h2,p{margin:0}h1{font-size:clamp(31px,6vw,56px);line-height:1.02;letter-spacing:-.055em;margin:9px 0 15px}h2{font-size:21px;letter-spacing:-.025em}p{color:var(--muted)}.topline,.kicker,.badge{font:700 11px/1.4 ui-monospace,monospace;letter-spacing:.14em;text-transform:uppercase;color:var(--accent)}.intro{display:grid;gap:14px;margin-bottom:24px}.badge{border:1px solid #3f776c;background:#122624;color:#a3f7d7;justify-self:start;padding:6px 10px;border-radius:999px;letter-spacing:.08em}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.panel{background:rgba(17,27,41,.94);border:1px solid var(--stroke);border-radius:14px;padding:clamp(15px,3vw,23px);min-width:0}.wide{grid-column:1/-1}.heading{margin-bottom:10px}.heading p{font-size:14px;margin-top:3px}form{display:grid;gap:11px;margin:14px 0 0}label{display:grid;gap:3px;color:var(--muted);font-size:13px}.pair{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:8px}input,textarea,select,button{font:inherit;border-radius:8px;border:1px solid #465d73;padding:8px 10px;width:100%;min-width:0;color:var(--fg);background:#0c1420}input:focus-visible,textarea:focus-visible,button:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}textarea{resize:vertical;min-height:70px}button{cursor:pointer;width:auto;justify-self:start;color:#081b19;background:var(--accent);border-color:var(--accent);font-weight:700}button:disabled{cursor:progress;opacity:.65}a{color:var(--accent)}output{display:block;white-space:pre-wrap;overflow-wrap:anywhere;color:#d4e6f7;background:#0b131d;border:1px solid #233344;border-radius:8px;padding:10px 12px;margin-top:12px;font-size:14px;min-height:44px}.foot{font-size:13px;margin-top:14px}@media(max-width:690px){.grid{grid-template-columns:minmax(0,1fr)}}
 </style></head><body><main>
-<header class="intro"><div><div class="topline">Cloud console / Research only</div><h1>Orbital Mission Sandbox</h1><p>Four-agent closed-loop handoff testing over the C++ WASM models, read-only market replay, and Workers AI.</p></div><div class="badge">Trade execution off · 4-turn handoff loop active</div></header>
+<header class="intro"><div><div class="topline">Cloud console / Research only</div><h1>Orbital Mission Sandbox</h1><p>Four researchers take turns arguing about the paper. Sandbox tests are listed separately from their reasoning.</p></div><div class="badge">Trade execution off · 4-turn handoff loop active</div></header>
 <div class="grid">
-<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Automatic cloud research</h2><p>Every 15 minutes, all four roles hand off the same case in sequence, mutating gain, altitude, and cotShock to test orbit lock.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output><output id="coverage" aria-live="polite">Checking model coverage…</output></section>
+<section class="panel wide" aria-labelledby="station"><div class="heading"><div class="kicker">01 / Cloud operations</div><h2 id="station">Automatic cloud research</h2><p>Every 15 minutes, all four roles continue the discussion. The sandbox runs stay separate from what the roles argue.</p></div><output id="status" aria-live="polite">Checking the cloud state…</output><output id="coverage" aria-live="polite">Checking model coverage…</output></section>
 <section class="panel" aria-labelledby="sim"><div class="heading"><div class="kicker">02 / C++ models</div><h2 id="sim">Run a simulation</h2><p>Each request runs one case with the preserved C++ model.</p></div><form id="simulate"><div class="pair"><label>Model<select name="mode"><option value="orbit">Orbital brain</option><option value="capability">LLM capability</option><option value="materials">Rare-earth scenarios</option><option value="trading">Micro-futures simulation</option></select></label><label>Case<input type="number" name="cycle" min="1" max="12" value="1" required></label></div><div class="pair"><label>Starting altitude (km)<input type="number" name="altitude" min="50" max="1800" value="400" step="any" required></label><label>COT shock (-1 to 1)<input type="number" name="cotShock" min="-1" max="1" value="0" step="0.05"></label></div><button>Run simulation</button></form><output id="simResult" aria-live="polite">No simulation run yet.</output></section>
 <section class="panel" aria-labelledby="ai"><div class="heading"><div class="kicker">03 / Workers AI</div><h2 id="ai">Ask Orbital</h2><p>Uses the latest selected simulation. Does not see your uploaded market file.</p></div><form id="chat"><label>Question<textarea name="question" maxlength="1000" placeholder="What does fuel margin mean in this simulation?" required></textarea></label><button>Ask Orbital</button></form><output id="answer" aria-live="polite">No answer yet.</output></section>
 <section class="panel" aria-labelledby="market"><div class="heading"><div class="kicker">04 / Market intelligence</div><h2 id="market">MNQ waterfall and replay</h2><output id="waterfall" aria-live="polite">Market waterfall: awaiting an authorized data feed.</output><p>Import up to 400 observations in Futures Signal Ledger's market_data.json format. Replay is not live, and Orbital doesn't store the file.</p></div><form id="replay"><label>Choose a JSON file<input name="file" type="file" accept=".json,application/json" required></label><button>Analyze replay</button></form><output id="tape" aria-live="polite">No replay loaded.</output><p class="foot"><a href="https://github.com/Javan2297/futures-signal-ledger" rel="noopener noreferrer">Futures Signal Ledger format and source</a> · <a href="/api/replay/stress" rel="noopener noreferrer">Run stress tape</a></p></section>
 <section class="panel" aria-labelledby="feed"><div class="heading"><div class="kicker">05 / Terminal relay</div><h2 id="feed">Inspect feeder routing</h2><p>One terminal anchor and four modeled actions, without a local terminal.</p></div><form id="feeder"><label>Terminal line<input name="line" maxlength="200" value="MNQ orderflow pulse" required></label><button>Inspect routing</button></form><output id="packet" aria-live="polite">No input routed yet.</output></section>
-<section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Agent handoffs</div><h2 id="board-title">Message board</h2><p>Each scheduled slot runs a 4-turn live handoff where each role challenges the previous turn and mutates the next run's parameters.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
+<section class="panel wide" aria-labelledby="board-title"><div class="heading"><div class="kicker">06 / Agent handoffs</div><h2 id="board-title">Message board</h2><p>Four roles argue the assigned paper. Any separate sandbox measurement is labeled below the argument.</p></div><output id="board" aria-live="polite">Loading model handoffs…</output></section>
 <section class="panel wide" aria-labelledby="questions-title"><div class="heading"><div class="kicker">06b / Shared memory</div><h2 id="questions-title">Evolving questions</h2><p>Open questions persist beyond the recent board posts.</p></div><output id="questions" aria-live="polite">Loading open questions…</output></section>
 <section class="panel wide" aria-labelledby="cot-title"><div class="heading"><div class="kicker">07 / Public data</div><h2 id="cot-title">CFTC weekly futures positioning</h2><p>Official reporting dates and aggregate contract counts.</p></div><output id="cot" aria-live="polite">Checking published positioning…</output><p class="foot"><a href="https://publicreportinghub.cftc.gov/Commitments-of-Traders/Legacy-Futures-Only/6dca-aqww" rel="noopener noreferrer">CFTC Traders Report, futures only</a></p></section>
 <section class="panel wide" aria-labelledby="corpus-title"><div class="heading"><div class="kicker">08 / Training data inventory</div><h2 id="corpus-title">Public research corpus</h2><p>Historical CFTC futures tables collected in the background.</p></div><output id="corpus" aria-live="polite">Reading corpus inventory…</output><p class="foot"><a href="https://www.cftc.gov/WebPolicy/index.htm" rel="noopener noreferrer">CFTC public-domain policy and attribution</a></p></section>
@@ -793,7 +800,7 @@ call('/api/status').then(x=>{
   $('coverage').textContent=Object.entries(roles).map(([mode,label])=>{const r=x.lab.find(r=>r.mode===mode);return label+': '+(r?'case '+r.simulation.case+' at '+new Date(r.processedAt).toLocaleString():'waiting for its first recorded slot');}).join('\\n');
   $('waterfall').textContent='Market waterfall: awaiting an authorized MNQ feed. No live quotes, price change, altitude, or AI market observation.';
 }).catch(e=>{$('status').textContent=e.message;$('coverage').textContent='Could not load model coverage.';});
-call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.turn?' · turn '+p.turn:'')+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.note,p.aiNote?(p.inquiry?.selection==='Workers AI handoff'?'Model reasoning: ':'Deterministic fallback: ')+p.aiNote:'',p.executedTest?'Executed '+p.executedTest.tool+' ('+p.executedTest.source+'): lock '+(p.executedTest.before.locked?'on':'off')+' → '+(p.executedTest.after.locked?'on':'off')+', peak '+p.executedTest.before.peakLookahead+'D → '+p.executedTest.after.peakLookahead+'D, fuel margin '+p.executedTest.before.fuelMargin+'× → '+p.executedTest.after.fuelMargin+'×.':'',p.routeTool?'QUBO tool (shock '+p.routeTool.shockSeed+'): '+p.routeTool.profile+' · exact '+p.routeTool.pair.join(' + ')+' ('+p.routeTool.score+') vs greedy '+p.routeTool.greedyPair.join(' + ')+' (regret '+p.routeTool.heuristicRegret+')':''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
+call('/api/board').then(x=>{$('board').textContent=x.posts.length?x.posts.map(p=>[p.from+' → '+p.to+' · '+new Date(p.processedAt).toLocaleString()+(p.turn?' · turn '+p.turn:'')+(p.inReplyTo===null?'':' · replies to slot '+p.inReplyTo),p.aiNote?(p.inquiry?.selection==='Workers AI handoff'?'Reasoning: ':'Deterministic fallback: ')+p.aiNote:'',p.executedTest?'Executed '+p.executedTest.tool+' ('+p.executedTest.source+'): lock '+(p.executedTest.before.locked?'on':'off')+' → '+(p.executedTest.after.locked?'on':'off')+', peak '+p.executedTest.before.peakLookahead+'D → '+p.executedTest.after.peakLookahead+'D, fuel margin '+p.executedTest.before.fuelMargin+'× → '+p.executedTest.after.fuelMargin+'×. This is a simulation, not a test of the paper.':'',p.routeTool?'QUBO tool (shock '+p.routeTool.shockSeed+'): '+p.routeTool.profile+' · exact '+p.routeTool.pair.join(' + ')+' ('+p.routeTool.score+') vs greedy '+p.routeTool.greedyPair.join(' + ')+' (regret '+p.routeTool.heuristicRegret+')':''].filter(Boolean).join('\\n')).join('\\n\\n'):'No scheduled handoff has posted yet.';}).catch(e=>$('board').textContent=e.message);
 call('/api/questions').then(x=>{$('questions').textContent=x.questions.length?x.questions.map(q=>[q.title+' · open',q.topic+' · '+q.revisits+' revisits · last: '+q.lastRole+' at '+new Date(q.revisitedAt).toLocaleString(),'Latest challenge: '+q.latestChallenge,'What changed: '+q.latestReflection].join('\\n')).join('\\n\\n'):'No evolving questions recorded yet.';}).catch(e=>$('questions').textContent=e.message);
 call('/api/cftc').then(x=>{const count=n=>new Intl.NumberFormat().format(n);const data=x.data;
   $('cot').textContent=data?.rows.length?[...(data.status==='ok'?[]:['Latest refresh failed; showing the last published snapshot.']),...data.rows.map(r=>r.symbol+' · '+r.reportDate+' · Open interest '+count(r.openInterest)+' · Noncommercial longs '+count(r.noncommercialLongs)+' / shorts '+count(r.noncommercialShorts))].join('\\n'):'No published snapshot saved yet.';
