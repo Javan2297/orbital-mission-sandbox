@@ -542,7 +542,13 @@ async function askAI(env,q,context,redTeam=false) {
       temperature:redTeam?0.65:0.2
     });
   } catch (error) { throw Object.assign(bad(503,'Workers AI is unavailable or its shared free quota was reached.'),{aiDiagnostic:aiFailureNumbers(error)}); }
-  if(typeof result?.response!=='string'||!result.response.trim()) throw Object.assign(bad(503,'Workers AI returned no text.'),{aiDiagnostic:aiFailureNumbers(result)??'empty response'});
+  if(typeof result?.response!=='string'||!result.response.trim()) {
+    const shape = redTeam ? {
+      response: !Object.hasOwn(result ?? {},'response') ? 'missing' : typeof result.response!=='string' ? 'non-string' : 'blank',
+      toolCallsPresent: Object.hasOwn(result ?? {},'tool_calls')
+    } : 'empty response';
+    throw Object.assign(bad(503,'Workers AI returned no text.'),{aiDiagnostic:aiFailureNumbers(result)??shape});
+  }
   return {model:MODEL,answer:result.response.trim(),tradeExecution:false};
 }
 
